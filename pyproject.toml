@@ -1,0 +1,47 @@
+[project]
+name = "domain-state"
+version = "0.0.1"
+description = "Specification and base implementation of domain state that agents and humans maintain through a FastAPI API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "pydantic>=2.12",
+]
+
+[project.optional-dependencies]
+fastapi = ["fastapi>=0.136.0", "httpx>=0.27.0"]
+postgres = ["asyncpg>=0.30.0"]
+dev = [
+    "domain-state[fastapi,postgres]",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.15.20",
+]
+
+[dependency-groups]
+dev = [
+    "domain-state[fastapi,postgres]",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.15.20",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/domain_state"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "unit: fast, no network/filesystem dependency",
+    "postgres: needs a reachable Postgres (DOMAIN_STATE_TEST_POSTGRES_DSN); skipped otherwise",
+]
