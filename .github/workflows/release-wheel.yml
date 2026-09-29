@@ -1,0 +1,102 @@
+# Build the wheel on a version tag and publish it to the GATED PRIVATE prefix of the R2 bucket behind
+# https://datacrew.space/packages/private/domain-state/ (jaewilson07/datacrew-site ADR-037/038).
+# Reference: jaewilson07/dc-auth release-wheel.yml and datacrew-site .agents/runbooks/release-wheel/RUNBOOK.md.
+#
+# Object key: private/domain-state/<wheel filename>. The route handler serves /packages/private/<pkg>/ only to
+# a `dc_` token whose subject holds the `packages-private` entitlement (or a site admin); anonymous is 401.
+# Consumers install with:
+#   uv pip install domain-state --index-url https://__token__:<dc_token>@datacrew.space/packages/private/
+#
+# Required Actions secrets (Settings -> Secrets -> Actions; a human adds them, this workflow never sets them):
+#   PACKAGES_R2_ACCOUNT_ID, PACKAGES_R2_ACCESS_KEY_ID, PACKAGES_R2_SECRET_ACCESS_KEY
+#   (an R2 API token with Object Read & Write on the `datacrew-packages` bucket only; ADR-050 update
+#   documents the blast-radius caveat of sharing that token).
+#
+# Published versions are immutable (If-None-Match): re-running this job for the same tag rebuilds identical
+# bytes (SOURCE_DATE_EPOCH) and is a no-op; different bytes under the same filename fail. Bump the version.
+# .github/scripts/ holds vendored copies of datacrew-site's r2-publish.sh and scan-artifact-secrets.py:
+# change those there first.
+#
+# One-time bucket setup (datacrew-site RUNBOOK): the `private/` prefix already has an indefinite-retention
+# lock rule; no per-package lock rule is needed beneath it.
+name: Release wheel to the private package index
+
+on:
+    push:
+        tags:
+            - "v*.*.*"
+
+permissions:
+    contents: read
+
+jobs:
+    build-and-publish:
+        runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+        timeout-minutes: 20
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Set up Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: "3.12"
+
+            - name: Install build and test dependencies
+              run: pip install build -e ".[dev]"
+
+            - name: Test (Postgres cases skip here; CI runs them against a service container)
+              run: pytest tests -q
+
+            - name: Build wheel
+              # Reproducible: pin the wheel's zip timestamps to the tagged commit, so a retried job
+              # rebuilds identical bytes and the publish step sees "already published", not a conflict.
+              run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build --wheel
+
+            - name: Inspect wheel
+              id: wheel
+              run: |
+                  WHEEL=$(find dist -maxdepth 1 -name '*.whl' | head -1)
+                  WHEEL_NAME=$(basename "$WHEEL")
+                  SHA256=$(sha256sum "$WHEEL" | cut -d' ' -f1)
+                  VERSION="${GITHUB_REF_NAME#v}"
+                  # The published filename is permanent: refuse a tag whose version disagrees with pyproject.toml's.
+                  WHEEL_VERSION=$(echo "$WHEEL_NAME" | cut -d- -f2)
+                  if [ "$WHEEL_VERSION" != "$VERSION" ]; then
+                      echo "::error::tag ${GITHUB_REF_NAME} but the wheel is ${WHEEL_VERSION}; bump pyproject.toml"
+                      exit 1
+                  fi
+                  {
+                      echo "path=$WHEEL"
+                      echo "name=$WHEEL_NAME"
+                      echo "sha256=$SHA256"
+                      echo "version=$VERSION"
+                  } >> "$GITHUB_OUTPUT"
+                  echo "Built $WHEEL_NAME (sha256=$SHA256, version=$VERSION)"
+
+            - name: Scan wheel for credentials
+              run: python3 .github/scripts/scan-artifact-secrets.py "${{ steps.wheel.outputs.path }}"
+
+            - name: Publish to R2 (private/domain-state/)
+              env:
+                  R2_ACCOUNT_ID: ${{ secrets.PACKAGES_R2_ACCOUNT_ID }}
+                  R2_ACCESS_KEY_ID: ${{ secrets.PACKAGES_R2_ACCESS_KEY_ID }}
+                  R2_SECRET_ACCESS_KEY: ${{ secrets.PACKAGES_R2_SECRET_ACCESS_KEY }}
+                  WHEEL_PATH: ${{ steps.wheel.outputs.path }}
+                  WHEEL_NAME: ${{ steps.wheel.outputs.name }}
+              run: |
+                  .github/scripts/r2-publish.sh "private/domain-state/${WHEEL_NAME}" "$WHEEL_PATH" \
+                      --source "${GITHUB_REPOSITORY}@${GITHUB_REF_NAME} ${GITHUB_SHA}"
+
+            - name: Verify the private index is gated
+              # No token is available to CI, so this checks the negative half of the acceptance: an
+              # anonymous request to the private index must be refused. The authenticated half (uv pip
+              # install with a dc_ token) is a manual check; see the PR description.
+              run: |
+                  code=$(curl -s -o /dev/null -w '%{http_code}' "https://datacrew.space/packages/private/domain-state")
+                  echo "anonymous GET /packages/private/domain-state -> HTTP ${code}"
+                  if [ "$code" != "401" ]; then
+                      echo "::error::expected 401 for an anonymous request to the private index, got ${code}"
+                      exit 1
+                  fi
