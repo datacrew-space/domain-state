@@ -43,10 +43,11 @@ jobs:
                   $SUDO apt-get update -qq
                   DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq postgresql >/dev/null
                   PGV=$(ls /usr/lib/postgresql | sort -V | tail -1)
-                  $SUDO pg_ctlcluster "$PGV" main start
+                  $SUDO pg_ctlcluster "$PGV" main start || $SUDO pg_ctlcluster "$PGV" main status
                   for i in $(seq 1 30); do $AS_PG pg_isready -q && break; sleep 1; done
                   $AS_PG psql -qc "ALTER USER postgres PASSWORD 'test'"
-                  $AS_PG createdb domain_state_test
+                  $AS_PG psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'domain_state_test'" | grep -q 1 \
+                      || $AS_PG createdb domain_state_test
 
             - uses: actions/setup-python@v5
               with:
