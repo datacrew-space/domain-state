@@ -6,7 +6,7 @@
 # if hosted runners are blocked (account billing).
 #
 # Postgres: tests/postgres_support.py reads DOMAIN_STATE_TEST_POSTGRES_DSN and skips the postgres cases
-# when it is unset, so this job sets it against a service container. Each store gets its own throwaway
+# when it is unset, so this job installs a local Postgres and sets it. Each store gets its own throwaway
 # schema, so the shared server stays clean. The job fails if the postgres cases were skipped.
 name: CI
 
@@ -27,25 +27,26 @@ jobs:
         runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
         timeout-minutes: 20
 
-        services:
-            postgres:
-                image: postgres:16
-                env:
-                    POSTGRES_PASSWORD: test
-                    POSTGRES_DB: domain_state_test
-                ports:
-                    - 55432:5432
-                options: >-
-                    --health-cmd "pg_isready -U postgres"
-                    --health-interval 5s
-                    --health-timeout 5s
-                    --health-retries 10
-
         env:
-            DOMAIN_STATE_TEST_POSTGRES_DSN: postgresql://postgres:test@127.0.0.1:55432/domain_state_test
+            DOMAIN_STATE_TEST_POSTGRES_DSN: postgresql://postgres:test@127.0.0.1:5432/domain_state_test
 
         steps:
             - uses: actions/checkout@v4
+
+            # The cubby runners have no docker socket (infra-cubby apps/github-runner README), so a
+            # `services:` container cannot start there. Install Postgres inside the job instead; the
+            # runner is root in its own container, hosted runners use sudo.
+            - name: Start Postgres
+              run: |
+                  SUDO=""; AS_PG="runuser -u postgres --"
+                  if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; AS_PG="sudo -u postgres"; fi
+                  $SUDO apt-get update -qq
+                  DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq postgresql >/dev/null
+                  PGV=$(ls /usr/lib/postgresql | sort -V | tail -1)
+                  $SUDO pg_ctlcluster "$PGV" main start
+                  for i in $(seq 1 30); do $AS_PG pg_isready -q && break; sleep 1; done
+                  $AS_PG psql -qc "ALTER USER postgres PASSWORD 'test'"
+                  $AS_PG createdb domain_state_test
 
             - uses: actions/setup-python@v5
               with:
@@ -68,6 +69,6 @@ jobs:
                   out=$(pytest tests -m postgres -rs -q 2>&1) || { echo "$out"; exit 1; }
                   echo "$out" | tail -5
                   if echo "$out" | grep -qE "SKIPPED|skipped"; then
-                      echo "::error::Postgres tests were skipped; the service container is not reachable"
+                      echo "::error::Postgres tests were skipped; the database is not reachable"
                       exit 1
                   fi
