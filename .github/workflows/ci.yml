@@ -1,0 +1,73 @@
+# Runs the whole suite: unit tests, SQLite and Postgres store tests, and tests/conformance.
+#
+# runs-on follows the house convention: the CI_RUNS_ON repo variable (a JSON string or array,
+# e.g. '["self-hosted","cubby"]') selects the self-hosted cubby runners; unset, it falls back to
+# GitHub-hosted ubuntu-latest. Set it under Settings -> Secrets and variables -> Actions -> Variables
+# if hosted runners are blocked (account billing).
+#
+# Postgres: tests/postgres_support.py reads DOMAIN_STATE_TEST_POSTGRES_DSN and skips the postgres cases
+# when it is unset, so this job sets it against a service container. Each store gets its own throwaway
+# schema, so the shared server stays clean. The job fails if the postgres cases were skipped.
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    test:
+        runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+        timeout-minutes: 20
+
+        services:
+            postgres:
+                image: postgres:16
+                env:
+                    POSTGRES_PASSWORD: test
+                    POSTGRES_DB: domain_state_test
+                ports:
+                    - 55432:5432
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+
+        env:
+            DOMAIN_STATE_TEST_POSTGRES_DSN: postgresql://postgres:test@127.0.0.1:55432/domain_state_test
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.12"
+
+            - name: Install
+              run: pip install -e ".[dev]"
+
+            - name: Lint
+              run: ruff check . && ruff format --check .
+
+            - name: Unit tests, SQLite and Postgres store tests
+              run: pytest tests --ignore=tests/conformance -ra
+
+            - name: Conformance suite
+              run: pytest tests/conformance -ra
+
+            - name: Postgres cases must not be skipped
+              run: |
+                  out=$(pytest tests -m postgres -rs -q 2>&1) || { echo "$out"; exit 1; }
+                  echo "$out" | tail -5
+                  if echo "$out" | grep -qE "SKIPPED|skipped"; then
+                      echo "::error::Postgres tests were skipped; the service container is not reachable"
+                      exit 1
+                  fi
