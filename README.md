@@ -8,3 +8,10 @@ agents both work on, changed only through small typed operations.
 - `src/domain_state/`: models, service, stores, FastAPI router factory, conformance harness.
 
 Status: pre-release, built from dry runs against bid-buddy, the onlyalix blog and Pattern Hunter.
+
+## Where this fits
+
+- **Why, and where everything lives:** the pattern doc, [`docs/patterns/stateful-objects-agents-manipulate.md`](https://github.com/jaewilson07/simpleDiscordBot/blob/main/docs/patterns/stateful-objects-agents-manipulate.md) (map table: terms, dry runs, ADR-060/061, skills, template, adoption project).
+- **Building an mdrag knowledge-app plugin:** this spec is the registration contract (declared level, R13, R21, R22, R30c, R32 for owned kinds; the section 12 conformance tests as a release gate). See mdrag ADR 0056, `docs/adr/0056-knowledge-apps-are-plugins.md` (mdrag PR #1887), and the manifest in [mdrag#1871](https://github.com/jaewilson07/mdrag/issues/1871).
+- **Skills:** `define-domain-state` (new domain), `conform-to-domain-state` (existing API), `use-domain-state-api` (consuming one), in the umbrella `.agents/skills/`.
+- **Server template:** `apps/_template-domain-state` in `jaewilson07/infra-bonker`.
