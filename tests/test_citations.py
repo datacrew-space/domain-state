@@ -13,6 +13,7 @@ from domain_state.citations import (
     FakeSourceResolver,
     NotFound,
     Pending,
+    citation_id,
     citation_mirror,
     quotation_in_source,
 )
@@ -39,9 +40,11 @@ class Hunt(Aggregate):
 class MirrorSpy:
     def __init__(self) -> None:
         self.keys: list[str] = []
+        self.actions: list[tuple[str, str]] = []
 
     async def handle(self, entry) -> None:
         self.keys.append(entry.key)
+        self.actions.append((entry.key, entry.payload["action"]))
 
 
 def build(clock, resolver: FakeSourceResolver, mirror: MirrorSpy | None = None) -> DomainService:
@@ -202,12 +205,54 @@ async def test_recorded_citations_are_mirrored_through_the_outbox(clock):
     service = build(clock, resolver, mirror)
     hunt = await _hunt(service)
     recorded, _ = await _finding(service, hunt, cite(), cite("24 hours"))
-    assert mirror.keys == [f"{hunt}:{recorded}:0", f"{hunt}:{recorded}:1"]
+    assert sorted(mirror.keys) == sorted(
+        f"{hunt}:{recorded}:{citation_id(cite(q))}" for q in ("needs 24 hours to cure", "24 hours")
+    )
 
     pending, _ = await _finding(service, hunt, cite("x", document_id="doc-2"))
     assert len(mirror.keys) == 2  # nothing mirrored while pending
     await service.complete_pending("hunt", hunt, pending, {"doc-2": FakeSourceResolver.resolved("x marks it")}, ctx())
-    assert mirror.keys[-1] == f"{hunt}:{pending}:0"
+    assert mirror.keys[-1] == f"{hunt}:{pending}:{citation_id(cite('x', document_id='doc-2'))}"
+
+
+def test_citation_identity_ignores_order_locator_hash_and_whitespace():
+    a, b = cite("needs 24 hours"), cite("needs   24\nhours")
+    assert citation_id(a) == citation_id(b)
+    assert citation_id(a) == citation_id({**a, "locator": "p.9", "content_hash": "abc"})
+    assert citation_id(a) != citation_id(cite("needs 24 hours", document_id="doc-2"))
+    assert citation_id(a) != citation_id({**a, "polarity": "invalidates"})
+
+
+async def test_reordering_citations_is_not_a_change_and_mirrors_nothing(clock):
+    resolver = FakeSourceResolver()
+    resolver.add("doc-1", "col-1", TEXT)
+    mirror = MirrorSpy()
+    service = build(clock, resolver, mirror)
+    hunt = await _hunt(service)
+    item_id, result = await _finding(service, hunt, cite(), cite("24 hours"))
+    sent = list(mirror.actions)
+    await service.update_item(
+        "hunt", hunt, "findings", item_id, {"citations": [cite("24 hours"), cite()]}, ctx(base_version=result.version)
+    )
+    assert mirror.actions == sent
+
+
+async def test_removing_a_citation_withdraws_only_that_one_and_the_rest_keep_their_keys(clock):
+    resolver = FakeSourceResolver()
+    resolver.add("doc-1", "col-1", TEXT)
+    mirror = MirrorSpy()
+    service = build(clock, resolver, mirror)
+    hunt = await _hunt(service)
+    item_id, result = await _finding(service, hunt, cite(), cite("24 hours"))
+    mirror.actions.clear()
+    await service.update_item(
+        "hunt", hunt, "findings", item_id, {"citations": [cite("24 hours")]}, ctx(base_version=result.version)
+    )
+    gone = f"{hunt}:{item_id}:{citation_id(cite())}"
+    kept = f"{hunt}:{item_id}:{citation_id(cite('24 hours'))}"
+    assert (gone, "withdraw") in mirror.actions
+    assert (kept, "upsert") in mirror.actions
+    assert (kept, "withdraw") not in mirror.actions
 
 
 async def test_a_failing_mirror_never_fails_the_write(clock):

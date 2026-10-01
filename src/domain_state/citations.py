@@ -53,6 +53,17 @@ class Citation(BaseModel):
         return value
 
 
+def citation_id(citation: Citation | Mapping[str, Any]) -> str:
+    """A citation's identity (R32): a hash of what it claims, `(document_id, polarity, whitespace-normalised
+    quotation)`. Citations are an unordered set, so nothing positional is part of it. `locator` and `content_hash`
+    are not (best-effort and server-set), and two citations with the same identity are the same citation."""
+    get = citation.get if isinstance(citation, Mapping) else lambda k, d=None: getattr(citation, k, d)
+    claim = "\x1f".join(
+        (str(get("document_id")), str(get("polarity", "supports")), " ".join(str(get("quotation")).split()))
+    )
+    return hashlib.sha256(claim.encode()).hexdigest()[:24]
+
+
 class CitedItem(Item):
     """Base for an item kind that cites sources. `citation_status` is `recorded` once every cited Document
     resolved and every quotation was found in it, `pending_source` while any source is still ingesting (R6d).
@@ -201,7 +212,8 @@ class QuotationInSource:
 
 
 def _claims(citations: Sequence[Citation]) -> list[dict[str, Any]]:
-    return [c.model_dump(exclude={"content_hash"}) for c in citations]
+    """The citations as claims, in a canonical order: reordering a set of citations is not a new claim."""
+    return sorted((c.model_dump(exclude={"content_hash"}) for c in citations), key=lambda c: citation_id(c))
 
 
 def _as_result(value: Any) -> ResolvedSource | Pending | NotFound:
@@ -224,8 +236,10 @@ def quotation_in_source(
 
 def citation_mirror(collection: str, *, field: str = "citations") -> OutboxProducer:
     """An outbox producer (R32): for each item of `collection` whose citations became `recorded` or changed in a
-    commit, one `CITATION_MIRROR_TOPIC` message per citation, keyed `{aggregate_id}:{item_id}:{index}` so the
-    mdrag mirror can upsert idempotently. Pending items are not mirrored until they complete."""
+    commit, one `CITATION_MIRROR_TOPIC` message per citation, keyed `{aggregate_id}:{item_id}:{citation_id}` (see
+    `citation_id`; order never matters) so the mdrag mirror upserts idempotently. A citation that was mirrored and
+    is no longer on the item gets an `action: "withdraw"` message under its old key. Pending items are not mirrored
+    until they complete."""
 
     def produce(aggregate_id: str, frames: list[Any], state: dict[str, Any]) -> list[OutboxMessage]:
         changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
@@ -236,26 +250,35 @@ def citation_mirror(collection: str, *, field: str = "citations") -> OutboxProdu
             elif frame.collection == collection and frame.item_id is not None:
                 first_before = changes[frame.item_id][0] if frame.item_id in changes else frame.before
                 changes[frame.item_id] = (first_before, frame.after)
+
+        def message(item_id: str, cid: str, action: str, citation: dict[str, Any]) -> OutboxMessage:
+            return OutboxMessage(
+                topic=CITATION_MIRROR_TOPIC,
+                key=f"{aggregate_id}:{item_id}:{cid}",
+                payload={
+                    "aggregate_id": aggregate_id,
+                    "collection": collection,
+                    "item_id": item_id,
+                    "citation_id": cid,
+                    "action": action,
+                    "citation": citation,
+                },
+            )
+
         messages = []
         for item_id, (before, after) in changes.items():
+            was_mirrored = before is not None and before.get("citation_status") == "recorded"
+            old = {citation_id(c): c for c in (before.get(field) or [])} if was_mirrored else {}
             if after is None or after.get("citation_status") != "recorded":
+                new: dict[str, dict[str, Any]] = {}
+                if after is not None:
+                    continue  # went pending: nothing to mirror until it completes
+            else:
+                new = {citation_id(c): c for c in (after.get(field) or [])}
+            if was_mirrored and old == new:
                 continue
-            if before is not None and before.get("citation_status") == "recorded" and before[field] == after[field]:
-                continue
-            for index, citation in enumerate(after.get(field) or []):
-                messages.append(
-                    OutboxMessage(
-                        topic=CITATION_MIRROR_TOPIC,
-                        key=f"{aggregate_id}:{item_id}:{index}",
-                        payload={
-                            "aggregate_id": aggregate_id,
-                            "collection": collection,
-                            "item_id": item_id,
-                            "citation_index": index,
-                            "citation": citation,
-                        },
-                    )
-                )
+            messages += [message(item_id, cid, "withdraw", c) for cid, c in old.items() if cid not in new]
+            messages += [message(item_id, cid, "upsert", c) for cid, c in new.items()]
         return messages
 
     return produce

@@ -146,7 +146,7 @@ Codes are a closed registry: `validation_failed`, `field_not_writable`, `version
 
 ## 8. Provenance and citations
 
-**R29. Citation model.** Where a domain makes claims about sources, items carry `citations: [Support]`, with `Support` = mdrag `Annotation_Support`: `document_id` (the Mongo `id`, not `document_uid`), `collection_id`, `quotation`, `locator`, `polarity`, `content_hash`.
+**R29. Citation model.** Where a domain makes claims about sources, items carry `citations`, an unordered set of `Support` (reordering is not a change, and no read or write depends on order), with `Support` = mdrag `Annotation_Support`: `document_id` (the Mongo `id`, not `document_uid`), `collection_id`, `quotation`, `locator`, `polarity`, `content_hash`.
 
 **R30. Cite only ingested sources.** A citation MUST resolve to a Document in an mdrag collection. If the Document is still ingesting, the citing item is stored `pending_source` and completed by a hook (R6d). It is never dropped. Bare URLs are not citations.
 
@@ -156,7 +156,7 @@ Codes are a closed registry: `validation_failed`, `field_not_writable`, `version
 
 **R31. Drift.** The `gaps` view flags citations whose Document `content_hash` has changed.
 
-**R32. Mirror.** Each citation MAY be mirrored into mdrag as an Annotation with an idempotency key derived from `(aggregate_id, item_id, citation_index)`, so `query_rag` finds domain objects from sources. The mirror is a projection driven by an outbox; failure never fails the domain write, and a repair job replays the outbox.
+**R32. Mirror.** Each citation MAY be mirrored into mdrag as an Annotation, keyed `(aggregate_id, item_id, citation_id)`, so `query_rag` finds domain objects from sources. `citation_id` is derived from what the citation claims (`document_id`, `polarity`, whitespace-normalised `quotation`), never from its position, so replays upsert and nothing depends on order. A citation that was mirrored and is later removed or edited is withdrawn under its old key. The mirror is a projection driven by an outbox; failure never fails the domain write, and a repair job replays the outbox. The key scheme is a wire contract: changing it orphans existing Annotations. (v0.3)
 
 ## 9. Agent surface
 
