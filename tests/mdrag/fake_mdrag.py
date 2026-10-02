@@ -5,7 +5,7 @@ It implements only the routes the extra calls, matching mdrag main (6d50c2ba) wh
 - Documents are read by `document_uid`, never by Mongo `_id`; detail `chunk_count` is always null (mdrag#1923).
 - The listing includes Annotation rows, hides archived ones, honours `include_annotations`, `sort_by`,
   `sort_order` (default `updated_at` desc) and a page cap of 100.
-- Reads need read access to the Collection (403 otherwise); writes (ingest, archive) need write access.
+- Reads need read access to the Collection (bare 403 otherwise); writes (ingest, archive) need write access (bare 403).
 - `POST /ingest/annotation` mints `annotation://{kind}/{key}` -> `uuid5`, upserts, never touches `archived`, pins the
   cited Document's `content_hash`, and re-verifies every quotation against the cited Document's `content` only
   (`fill_citations`: 422 when absent or the Document is gone). A kind in `owned_kinds` needs `X-DC-App-Credential`
@@ -150,7 +150,7 @@ class FakeMdrag:
         q = request.url.params
         collection_id = q.get("collection_id")
         if collection_id not in self.readable:
-            return _error(403, "collection_access_denied", "Collection access denied")
+            return _bare_403("Collection access denied")
         page, size = int(q.get("page", "1")), min(int(q.get("page_size", "20")), self.page_size_cap)
         rows = [r for r in self.rows.values() if r["collection_id"] == collection_id and not r["archived"]]
         if q.get("include_annotations", "true") == "false":
@@ -171,7 +171,7 @@ class FakeMdrag:
         if row is None:
             return _error(404, "document_not_found", "Document not found")
         if row["collection_id"] not in self.readable:
-            return _error(403, "collection_access_denied", "Collection access denied")
+            return _bare_403("Collection access denied")
         body = {**self._summary(row), "content": row["content"], "chunk_count": None}  # mdrag#1923: never filled
         return httpx.Response(200, json=body)
 
@@ -180,13 +180,13 @@ class FakeMdrag:
         if row is None:
             return _error(404, "document_not_found", "Document not found")
         if row["collection_id"] not in self.readable:
-            return _error(403, "collection_access_denied", "Collection access denied")
+            return _bare_403("Collection access denied")
         items = [{"chunk_index": i, "content": c} for i, c in enumerate(row["passages"])]
         return httpx.Response(200, json={"document_uid": uid, "passages": items, "total": len(items)})
 
     def _ingest_annotation(self, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
         if body["collection_id"] not in self.writable:
-            return _error(403, "collection_access_denied", f"no write access to {body['collection_id']}")
+            return _bare_403(f"no write access to {body['collection_id']}")
         if body["kind"] in self.owned_kinds and not request.headers.get("x-dc-app-credential"):
             return _error(403, "owned_kind_not_owned", f"kind {body['kind']} is owned by an app")
         supports = []
@@ -240,7 +240,7 @@ class FakeMdrag:
         if row is None:
             return _error(404, "document_not_found", "Document not found")
         if row["collection_id"] not in self.writable:
-            return _error(403, "collection_access_denied", "no write access")
+            return _bare_403("no write access")
         self._set_archived(uid, archived=archived)
         return httpx.Response(200, json={"document_uid": uid, "archived": archived})
 
@@ -250,6 +250,11 @@ class FakeMdrag:
         for annotation in self.annotations.values():  # the cascade (#668 AC2)
             if any(s["document_uid"] == row["id"] for s in annotation.get("annotates", [])):
                 annotation["archived"] = archived
+
+
+def _bare_403(detail: str) -> httpx.Response:
+    """mdrag's collection gates raise a plain `HTTPException(403)`: a `detail` and no `error_code` (documents/router.py)."""
+    return httpx.Response(403, json={"detail": detail})
 
 
 def _error(status: int, code: str, detail: str) -> httpx.Response:

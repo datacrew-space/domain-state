@@ -14,7 +14,11 @@ PASSAGE_SEPARATOR = "\n\n"
 CredentialFor = Callable[[OpContext], Awaitable[MdragCredential]]
 """The host's answer to "what credential does this caller's lookup carry?". Called once per `resolve`, with the
 request's `OpContext`, so every check runs as the user or agent who made the write (mdrag#1639, R23) and no
-credential is fixed when the Domain is defined."""
+credential is fixed when the Domain is defined.
+
+`DomainService.complete_pending` is called by the host when a source finishes ingesting, usually from a worker, so
+its `ctx` may carry a system principal rather than the user who cited the source. `credential_for` must return a
+credential that can read the cited Collection for such a principal too (or the lookup is NotFound, R23)."""
 
 
 class MdragSourceResolver:
@@ -23,8 +27,8 @@ class MdragSourceResolver:
     - `document_id` is the Document's Mongo `_id` (R30c). mdrag reads a Document by its content-derived
       `document_uid`, so the `_id` is found by paging the named Collection's source Documents, oldest first
       (workaround for mdrag#1923). Archived Documents are not listed and so resolve as `NotFound`.
-    - A Collection the caller cannot read answers `NotFound`, the same as a Document that does not exist (R23). A
-      403 for any other reason (bad or under-scoped credential) raises instead of hiding the missing scope.
+    - A Collection the caller cannot read answers `NotFound`, the same as a Document that does not exist (R23):
+      on a read, any 403 that is not about an app or an owned kind (`app_*`, `owned_kind_*`, which raise).
     - A Document with no text and no Passages yet is a save stub still ingesting: `Pending` (R6d). mdrag does not
       expose the ingest status, so "no text yet" is the observable signal (mdrag#1923).
     - The text is the Document's content; if that is empty, its Passages are fetched and joined in order. The

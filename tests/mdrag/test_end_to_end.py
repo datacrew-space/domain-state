@@ -9,7 +9,15 @@ from pydantic import Field
 from domain_state.citations import CITATION_MIRROR_TOPIC, CitedItem, citation_mirror, quotation_in_source
 from domain_state.definition import Domain
 from domain_state.errors import GuardFailedError, RefBrokenError
-from domain_state.mdrag import CitationMirrorHandler, MdragClient, MdragCredential, MdragSourceResolver, MirrorCaller
+from domain_state.mdrag import (
+    CitationMirrorHandler,
+    InMemoryDeadLetters,
+    InMemoryMirrorLedger,
+    MdragClient,
+    MdragCredential,
+    MdragSourceResolver,
+    MirrorCaller,
+)
 from domain_state.mdrag.errors import MdragUnavailableError
 from domain_state.model import Aggregate
 from domain_state.ports import AllowAllAuthorizer
@@ -46,7 +54,13 @@ def build(clock, fake: FakeMdrag) -> DomainService:
         return MirrorCaller(credential=CREDENTIAL, principal_id="p_agent1")
 
     mirror = CitationMirrorHandler(
-        client, kind="research.citation", collection_id="col-mirror", caller=caller, annotator_version="r1"
+        client,
+        kind="research.citation",
+        collection_id="col-mirror",
+        caller=caller,
+        annotator_version="r1",
+        ledger=InMemoryMirrorLedger(),
+        dead_letters=InMemoryDeadLetters(),
     )
     return DomainService(
         domain, InMemoryStore(), AllowAllAuthorizer(), clock=clock, outbox_handlers={CITATION_MIRROR_TOPIC: mirror}

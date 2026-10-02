@@ -13,9 +13,11 @@ from domain_state.citations import citation_id
 from domain_state.mdrag import (
     CitationMirrorHandler,
     InMemoryDeadLetters,
+    InMemoryMirrorLedger,
     MdragClient,
     MdragCredential,
     MirrorCaller,
+    replay_dead_letters,
 )
 from domain_state.mdrag.errors import (
     MdragCredentialRejectedError,
@@ -75,6 +77,8 @@ def handler_for(
         )
 
     fake.writable.add(collection) if isinstance(collection, str) else None
+    kw.setdefault("ledger", InMemoryMirrorLedger())
+    kw.setdefault("dead_letters", InMemoryDeadLetters())
     return CitationMirrorHandler(
         MdragClient(fake.client()), kind=KIND, collection_id=collection, caller=caller, annotator_version="r1", **kw
     )
@@ -195,7 +199,7 @@ async def test_a_quotation_that_drifted_before_its_upsert_is_dead_lettered_not_r
 async def test_a_refused_kind_is_dead_lettered_but_a_missing_write_grant_is_retried(fake, doc):
     handler = handler_for(fake, app_credential=None)
     await handler.handle(entry("upsert", citation(doc)))
-    assert [d.error_type for d in handler.dead_letters.letters] == ["MdragKindRefusedError"]
+    assert [d.error_type for d in handler.dead_letters.letters] == ["MdragKindNotOwnedError"]
 
     fake.writable.discard("col-mirror")
     retry = handler_for(fake)
@@ -214,7 +218,13 @@ async def test_mdrag_down_or_a_rejected_credential_raises_so_the_outbox_keeps_th
         return MirrorCaller(credential=MdragCredential(bearer=""), principal_id="p_1")
 
     handler = CitationMirrorHandler(
-        MdragClient(fake.client()), kind=KIND, collection_id="col-mirror", caller=caller, annotator_version="r1"
+        MdragClient(fake.client()),
+        kind=KIND,
+        collection_id="col-mirror",
+        caller=caller,
+        annotator_version="r1",
+        ledger=InMemoryMirrorLedger(),
+        dead_letters=InMemoryDeadLetters(),
     )
     with pytest.raises(MdragCredentialRejectedError):
         await handler.handle(entry("upsert", citation(doc)))
@@ -224,3 +234,26 @@ async def test_the_collection_can_be_chosen_per_aggregate(fake, doc):
     fake.writable.add("col-of-hunt-1")
     await handler_for(fake, collection=lambda e: f"col-of-{e.aggregate_id}").handle(entry("upsert", citation(doc)))
     assert fake.live_annotations()[0]["collection_id"] == "col-of-hunt-1"
+
+
+async def test_a_dead_letter_keeps_the_whole_entry_and_replays_once_the_cause_is_fixed(fake, doc):
+    handler = handler_for(fake, app_credential=None)
+    original = entry("upsert", citation(doc))
+    await handler.handle(original)
+    (letter,) = handler.dead_letters.letters
+    assert letter.entry == original and fake.live_annotations() == []
+
+    fixed = handler_for(fake, ledger=handler.ledger, dead_letters=handler.dead_letters)  # now holds the app credential
+    await replay_dead_letters(fixed, [letter])
+
+    assert len(fake.live_annotations()) == 1
+
+
+async def test_the_handler_will_not_be_built_without_a_ledger_or_a_dead_letter_sink(fake):
+    async def caller(_entry):
+        raise AssertionError
+
+    with pytest.raises(TypeError):
+        CitationMirrorHandler(
+            MdragClient(fake.client()), kind=KIND, collection_id="c", caller=caller, annotator_version="r1"
+        )

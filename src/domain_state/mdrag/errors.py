@@ -46,20 +46,29 @@ class MdragNotFoundError(MdragRefusedError):
 
 
 class MdragCollectionAccessDeniedError(MdragRefusedError):
-    """403 `collection_access_denied` on a read: the caller cannot read the Collection. For a citation this
-    means "not found" (R23)."""
+    """403 on a read that is not about an app or an owned kind. mdrag's Collection gates answer a bare 403 with no
+    `error_code`, so any other GET 403 means the caller cannot read the Collection. For a citation that is "not
+    found" (R23)."""
 
 
 class MdragWriteDeniedError(MdragRefusedError):
-    """403 `collection_access_denied` on a write: the caller cannot write the mirror Collection. Retryable: a
-    grant can arrive later."""
+    """403 on a write with no `error_code`: the caller cannot write the mirror Collection. Retryable: a grant can
+    arrive later."""
 
 
 class MdragKindRefusedError(MdragRefusedError):
-    """403 `owned_kind_*` / `app_*`: the Annotation kind belongs to an app and the request lacks its credential.
-    Needs configuration, not a retry."""
+    """403 `owned_kind_*` / `app_*`: the Annotation kind belongs to an app, or the app is not usable right now
+    (e.g. `app_disabled`). Retryable: the app can be re-enabled."""
+
+
+class MdragKindNotOwnedError(MdragKindRefusedError):
+    """403 `owned_kind_not_owned` or `app_credential_not_allowed_for_slug`: the credential is not the kind's
+    owner. Needs configuration, not a retry."""
 
     permanent = True
+
+
+PERMANENT_KIND_CODES = frozenset({"owned_kind_not_owned", "app_credential_not_allowed_for_slug"})
 
 
 class MdragAnnotationCollectionConflictError(MdragRefusedError):

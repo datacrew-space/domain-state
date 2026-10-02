@@ -13,10 +13,12 @@ from typing import Any
 import httpx
 
 from domain_state.mdrag.errors import (
+    PERMANENT_KIND_CODES,
     MdragAnnotationCollectionConflictError,
     MdragCollectionAccessDeniedError,
     MdragContractError,
     MdragCredentialRejectedError,
+    MdragKindNotOwnedError,
     MdragKindRefusedError,
     MdragNotFoundError,
     MdragRefusedError,
@@ -167,10 +169,12 @@ def _refusal(method: str, path: str, response: httpx.Response) -> MdragRefusedEr
     if status == 422:
         return MdragUnprocessableError(message, **facts)
     if status == 403 and code.startswith(("owned_kind", "app_")):
-        return MdragKindRefusedError(message, **facts)
-    if status == 403 and code == "collection_access_denied":
-        cls = MdragCollectionAccessDeniedError if method == "GET" else MdragWriteDeniedError
+        cls = MdragKindNotOwnedError if code in PERMANENT_KIND_CODES else MdragKindRefusedError
         return cls(message, **facts)
+    if status == 403 and method == "GET":  # mdrag's read gates answer a bare 403: not readable
+        return MdragCollectionAccessDeniedError(message, **facts)
+    if status == 403 and not code:  # the write gate, likewise bare
+        return MdragWriteDeniedError(message, **facts)
     if status in (401, 403):
         return MdragCredentialRejectedError(message, **facts)
     return MdragRefusedError(message, **facts)

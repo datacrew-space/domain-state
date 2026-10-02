@@ -23,11 +23,12 @@ never imports it.
 
 - `MdragSourceResolver(client, credential_for)` is the `SourceResolver` port. `resolve(document_id, collection_id,
   ctx)` is made as the caller in `ctx`: `credential_for(ctx)` supplies that caller's `MdragCredential` per call.
-  It reports `ResolvedSource`, `Pending` (still ingesting) or `NotFound`.
+  It reports `ResolvedSource`, `Pending` (still ingesting) or `NotFound`. `complete_pending` may call it with a
+  system principal, so `credential_for` must serve that too.
 - `CitationMirrorHandler(client, kind=..., collection_id=..., caller=..., annotator_version=..., ledger=...)` is
   the outbox handler for `CITATION_MIRROR_TOPIC`. `upsert` writes an Annotation keyed
   `{aggregate_id}:{item_id}:{citation_id}` (a replay updates the same one); `withdraw` archives it by the
-  `document_uid` kept in the `MirrorLedger` (make it durable). Stale entries are dropped by commit version.
+  `document_uid` kept in the `MirrorLedger`, which also gives per-key mutual exclusion (`exclusive(key)`), so concurrent deliveries of one key serialise. Stale entries are dropped by commit version.
   Transient failures raise, so the outbox keeps the entry and `DomainService.relay_outbox` replays it; permanent
-  ones (bad payload, 409, 422, refused kind) go to `dead_letters`. The domain write never fails.
+  ones (bad payload, 409, 422, `owned_kind_not_owned`, `app_credential_not_allowed_for_slug`) go to `dead_letters`, whole, and `replay_dead_letters` hands them back. `ledger` and `dead_letters` are required: `InMemoryMirrorLedger` and `InMemoryDeadLetters` are test helpers that lose state on restart, so a restarting host supplies durable ones. The domain write never fails.
 - The actor is the stable principal id (`MirrorCaller.principal_id`), never an email.

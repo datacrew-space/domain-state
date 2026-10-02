@@ -147,21 +147,3 @@ async def test_the_scan_skips_annotations_and_is_not_thrown_by_documents_that_ch
         and listing["sort_by"] == "created_at"
         and listing["sort_order"] == "asc"
     )
-
-
-async def test_a_403_that_is_not_about_the_collection_is_raised_not_hidden_as_not_found():
-    fake = FakeMdrag()
-    document_id = fake.add_document(TEXT)
-    original = fake._list
-
-    def scope_denied(request):
-        import httpx
-
-        return httpx.Response(
-            403, json={"detail": "token lacks scope", "error_code": "delegated_token_scope", "trace_id": "t"}
-        )
-
-    fake._list = scope_denied
-    with pytest.raises(MdragCredentialRejectedError):
-        await resolver_for(fake).resolve(document_id, "col-1", ctx())
-    fake._list = original

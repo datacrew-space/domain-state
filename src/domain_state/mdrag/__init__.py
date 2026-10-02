@@ -10,6 +10,7 @@ from domain_state.mdrag.mirror import (
     MirrorCaller,
     MirrorLedger,
     MirrorRecord,
+    replay_dead_letters,
 )
 from domain_state.mdrag.resolver import CredentialFor, MdragSourceResolver
 
@@ -25,4 +26,5 @@ __all__ = [
     "MirrorCaller",
     "MirrorLedger",
     "MirrorRecord",
+    "replay_dead_letters",
 ]
