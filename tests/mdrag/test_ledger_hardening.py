@@ -238,3 +238,16 @@ async def test_a_slow_mdrag_call_outlasting_idle_in_transaction_timeout_still_re
 
         assert len(fake.live_annotations()) == 1
         assert (await opened.ledger.get(entry("upsert", citation(doc)).key)).action == "upsert"
+
+
+async def test_a_block_that_raises_keeps_its_own_error_when_the_release_also_fails(tmp_path):
+    from domain_state.mdrag import StoreMirrorLedger
+    from domain_state.stores.sqlite import SqliteStore
+
+    store = SqliteStore(str(tmp_path / "ds.db"))
+    ledger = StoreMirrorLedger(store)
+    with pytest.raises(RuntimeError, match="mdrag call failed") as raised:
+        async with ledger.exclusive("k"):
+            store.close()  # the database goes away mid-block, so releasing the lease fails too
+            raise RuntimeError("mdrag call failed")
+    assert any("lease" in note for note in getattr(raised.value, "__notes__", []))

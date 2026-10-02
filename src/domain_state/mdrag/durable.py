@@ -102,16 +102,30 @@ class StoreMirrorLedger:
             heartbeat = asyncio.create_task(self._heartbeat(lease))
             try:
                 yield lease
-            finally:
-                lease.held = False
-                heartbeat.cancel()
-                # Release first, shielded: a cancel arriving here must not leave the key leased. A renewal still in
-                # flight cannot revive it (renewing needs an unexpired row). The heartbeat's error is on the lease.
-                await asyncio.shield(self._backend.release(key, owner, token))
-                await asyncio.gather(heartbeat, return_exceptions=True)
+            except BaseException as error:
+                await self._close(lease, heartbeat, failed=error)
+                raise
+            await self._close(lease, heartbeat, failed=None)
 
     async def get(self, key: str) -> MirrorRecord | None:
         return await self._backend.get(key)
+
+    async def _close(self, lease: _StoreLease, heartbeat: asyncio.Task[None], *, failed: BaseException | None) -> None:
+        """Stop renewing and release. Release comes first, shielded, so a cancel arriving here cannot leave the key
+        leased (a renewal still in flight cannot revive it: renewing needs an unexpired row). If the block already
+        failed, a failed release is noted on that error instead of replacing it; the lease then expires by itself."""
+        lease.held = False
+        heartbeat.cancel()
+        try:
+            await asyncio.shield(self._backend.release(lease.key, lease.owner, lease.token))
+        except Exception as release_error:
+            if failed is None:
+                raise
+            failed.add_note(
+                f"releasing the lease on mirror key {lease.key!r} also failed ({type(release_error).__name__}); "
+                f"it expires after lease_seconds"
+            )
+        await asyncio.gather(heartbeat, return_exceptions=True)  # its errors, if any, are on the lease
 
     @asynccontextmanager
     async def _queue(self, key: str) -> AsyncIterator[None]:
@@ -137,6 +151,8 @@ class StoreMirrorLedger:
             except asyncio.CancelledError:
                 # The attempt is already in the database (a worker thread, or the server) and may still take the
                 # lease after this waiter is gone: let it finish, then release whatever it took.
+                # If that release fails too, the lease expires after lease_seconds; the waiter's cancellation, not
+                # the cleanup's error, is what propagates.
                 cleanup = asyncio.ensure_future(self._release_if_taken(attempt, key, owner))
                 await asyncio.gather(asyncio.shield(cleanup), return_exceptions=True)
                 raise
@@ -151,16 +167,16 @@ class StoreMirrorLedger:
             await self._backend.release(key, owner, token)
 
     async def _heartbeat(self, lease: _StoreLease) -> None:
-        """Renew the lease while the block runs. Stops when a renewal finds it lost, or fails; a write through
-        the lease then raises `MirrorLeaseLostError` (chained to the failure)."""
+        """Renew the lease while the block runs, until a renewal finds it lost (expired or taken over). A renewal
+        that fails (a database blip) is retried on the next beat; the last failure is kept on the lease, and a write
+        that then finds the lease lost raises `MirrorLeaseLostError` chained to it."""
         while True:
             await asyncio.sleep(self._lease / 3)
             try:
                 if not await self._backend.renew(lease.key, lease.owner, lease.token, self._lease):
                     return
-            except Exception as error:  # noqa: BLE001  (kept on the lease and raised from its next write)
+            except Exception as error:  # noqa: BLE001  (kept on the lease and raised from its next failed write)
                 lease.heartbeat_error = error
-                return
 
 
 class _StoreLease:
@@ -275,10 +291,11 @@ def _immediate(conn: sqlite3.Connection) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:  # also when COMMIT itself failed: never leave the shared connection mid-transaction
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
 
 
 class _SqliteBackend:
