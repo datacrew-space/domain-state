@@ -103,3 +103,15 @@ class MirrorPrincipalError(MdragError):
 class UnsupportedLedgerStoreError(MdragError):
     """`StoreMirrorLedger` or `StoreDeadLetters` was given a store with no durable tables beside its outbox
     (`InMemoryStore` is lost on restart, which is what the store-backed ledger exists to avoid)."""
+
+
+class MirrorLeaseLostError(MdragError):
+    """A ledger write was made through a lease its holder no longer holds: the block has exited, or the lease
+    expired (the holder stalled past `lease_seconds` without renewing) and another worker may have taken the key.
+    Nothing was written. Retryable: the outbox redelivers the entry, and the ledger drops it if it was done."""
+
+
+class CorruptMirrorRecordError(MdragError):
+    """A ledger row holds a value the mirror never writes (e.g. an `action` other than upsert or withdraw): the
+    table was edited by hand or by something else. Not guessed at, since the wrong guess archives or revives an
+    Annotation."""

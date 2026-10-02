@@ -40,7 +40,10 @@ async def test_a_stale_upsert_racing_a_withdraw_ends_archived_with_the_ledger_at
 
     handler = handler_for(fake)
     handler._client = client_with(fake, slow_ingest)
-    await asyncio.gather(handler.handle(entry("upsert", c, version=1)), handler.handle(entry("withdraw", c, version=2)))
+    async with asyncio.timeout(10):
+        await asyncio.gather(
+            handler.handle(entry("upsert", c, version=1)), handler.handle(entry("withdraw", c, version=2))
+        )
 
     assert live(fake) == []
     record = await handler.ledger.get(entry("upsert", c).key)

@@ -4,9 +4,9 @@ One connection guarded by a lock. `commit` is a single `BEGIN IMMEDIATE` transac
 (its primary key is the D8 uniqueness check), CAS on the aggregate version, frame inserts and the commit's
 outbox entries land together or roll back together
 (R32, R36). `claim_outbox` stamps a lease in its own `BEGIN IMMEDIATE`, so two relays sharing the file never
-claim the same entry within one lease. The `mirror_ledger`, `mirror_locks` and `dead_letters`
-tables sit beside the outbox for the mdrag extra's `StoreMirrorLedger` and `StoreDeadLetters`. Compaction is detected, not stored: `read_frames` answers None when
-the frames right after `since_version` are no longer present.
+claim the same entry within one lease. Compaction is detected, not stored: `read_frames` answers None when
+the frames right after `since_version` are no longer present. `run_with_connection` lets an extension keep its own
+tables in the same file (the mdrag extra's `ds_`-prefixed ledger tables).
 """
 
 from __future__ import annotations
@@ -43,15 +43,6 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER NOT NULL DEFAULT 0, claimed_until TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
-CREATE TABLE IF NOT EXISTS mirror_ledger (
-    key TEXT PRIMARY KEY, document_uid TEXT, action TEXT NOT NULL, version INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS mirror_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS dead_letters (
-    entry_id TEXT PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
-    version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, attempts INTEGER NOT NULL,
-    claimed_until TEXT, error_type TEXT NOT NULL, message TEXT NOT NULL, dead_count INTEGER NOT NULL
-);
 """
 
 
@@ -106,6 +97,14 @@ class SqliteStore:
 
     async def mark_outbox_done(self, entry_ids: list[str]) -> None:
         await self._run(self._mark_outbox_done, list(entry_ids))
+
+    # --- extensions ------------------------------------------------------------------------------
+
+    async def run_with_connection(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """Run `fn(connection)` on the store's connection, under its lock and off the event loop. For an extension
+        that keeps its own tables in this file. The connection is in autocommit mode: `fn` opens and ends any
+        transaction it needs, and must not leave one open."""
+        return await self._run(fn, self._conn)
 
     # --- test hooks --------------------------------------------------------------------------------
 

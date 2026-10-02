@@ -3,12 +3,15 @@ mdrag's public knowledge API. The core package imports nothing from here."""
 
 from domain_state.mdrag.client import MdragClient, MdragCredential
 from domain_state.mdrag.durable import StoreDeadLetters, StoreMirrorLedger
+from domain_state.mdrag.errors import MirrorLeaseLostError
 from domain_state.mdrag.mirror import (
     CitationMirrorHandler,
     DeadLetter,
     InMemoryDeadLetters,
     InMemoryMirrorLedger,
     MirrorCaller,
+    MirrorIntent,
+    MirrorLease,
     MirrorLedger,
     MirrorRecord,
     replay_dead_letters,
@@ -25,6 +28,9 @@ __all__ = [
     "MdragCredential",
     "MdragSourceResolver",
     "MirrorCaller",
+    "MirrorIntent",
+    "MirrorLease",
+    "MirrorLeaseLostError",
     "MirrorLedger",
     "MirrorRecord",
     "StoreDeadLetters",
