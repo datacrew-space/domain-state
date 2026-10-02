@@ -14,7 +14,31 @@
 - Optional extra `domain-state[mdrag]` (`domain_state.mdrag`): `MdragClient`, `MdragSourceResolver`,
   `CitationMirrorHandler` with a required `MirrorLedger` and dead-letter sink, `replay_dead_letters`, and named
   errors. The core imports nothing from it.
-- `StoreMirrorLedger(store)` and `StoreDeadLetters(store)` (#13): the mirror's ledger and dead letters in
-  `SqliteStore` / `PostgresStore`, in new `mirror_ledger`, `dead_letters` (and, on SQLite, `mirror_locks`) tables
-  created beside the outbox. `exclusive(key)` is a row lock on Postgres and a lease on SQLite. `dead_letters.letters()`
-  and `.replay(handler)` survive a restart. New `UnsupportedLedgerStoreError`.
+- `StoreMirrorLedger(store)` and `StoreDeadLetters(store)` (#13, #15): the mirror's ledger and dead letters in the
+  database of a `SqliteStore` / `PostgresStore`, in `ds_mirror_ledger`, `ds_mirror_intents`, `ds_mirror_locks` and
+  `ds_dead_letters`, which the extra creates on first use (the core stores no longer create mirror tables).
+  `exclusive(key)` is a lease row with a fencing token on both backends, renewed while held (`lease_seconds`,
+  default 30) and released on cancel; it yields a `MirrorLease`, and ledger writes go only through it
+  (`MirrorLeaseLostError` once the lease is not held). An in-flight intent committed before each mdrag call lets a
+  withdraw that overtakes a lost upsert response still archive the Annotation. `dead_letters.letters()` and
+  `.replay(handler)` survive a restart. New `UnsupportedLedgerStoreError`, `MirrorLeaseLostError`,
+  `CorruptMirrorRecordError`, `MirrorIntent`, `MirrorLease`; `SqliteStore.run_with_connection` for extensions.
+
+### Migration (deployments that ran a build with #13's ledger)
+
+The mirror's tables were renamed and the Postgres ledger's columns tightened. They are not migrated automatically,
+because the old generic names (`mirror_ledger`, `dead_letters`, `mirror_locks`) could belong to the host. With the
+relay stopped, on Postgres (in the store's schema):
+
+```sql
+DELETE FROM mirror_ledger WHERE action IS NULL;  -- lock placeholders
+ALTER TABLE mirror_ledger RENAME TO ds_mirror_ledger;
+ALTER TABLE ds_mirror_ledger ALTER COLUMN action SET NOT NULL, ALTER COLUMN version SET NOT NULL,
+    ADD CHECK (action IN ('upsert', 'withdraw'));
+ALTER TABLE dead_letters RENAME TO ds_dead_letters;
+```
+
+On SQLite: `ALTER TABLE mirror_ledger RENAME TO ds_mirror_ledger; ALTER TABLE dead_letters RENAME TO
+ds_dead_letters; DROP TABLE mirror_locks;` (the action check is added on new files only). The missing tables are
+created on first use. `MirrorLedger` implementations must now yield a `MirrorLease` from `exclusive` and drop
+`put` from the ledger itself.

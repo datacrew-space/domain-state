@@ -105,8 +105,10 @@ class StoreMirrorLedger:
             finally:
                 lease.held = False
                 heartbeat.cancel()
-                await asyncio.gather(heartbeat, return_exceptions=True)  # its error, if any, is on the lease
+                # Release first, shielded: a cancel arriving here must not leave the key leased. A renewal still in
+                # flight cannot revive it (renewing needs an unexpired row). The heartbeat's error is on the lease.
                 await asyncio.shield(self._backend.release(key, owner, token))
+                await asyncio.gather(heartbeat, return_exceptions=True)
 
     async def get(self, key: str) -> MirrorRecord | None:
         return await self._backend.get(key)
