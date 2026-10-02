@@ -4,10 +4,10 @@
 done first), the CAS on the aggregate version (`UPDATE ... WHERE version = $n`, or `INSERT ... ON CONFLICT DO
 NOTHING` for a create), frame inserts and the commit's outbox entries land together or roll back together
 (R32, R36). `claim_outbox` stamps the lease with one `UPDATE` over rows picked `FOR UPDATE SKIP LOCKED`, so
-concurrent relays never claim the same entry within one lease. The `mirror_ledger` and `dead_letters` tables sit beside the outbox for the mdrag extra's
-`StoreMirrorLedger` and `StoreDeadLetters`; a ledger row with a NULL `action` is only the row lock's placeholder.
-Compaction is detected, not stored, as in
-`SqliteStore`. The pool is opened lazily on first use, so the constructor is synchronous.
+concurrent relays never claim the same entry within one lease. Compaction is detected, not stored, as in
+`SqliteStore`. The pool is opened lazily on first use, so the constructor is synchronous. An extension that keeps
+its own tables beside these (the mdrag extra's `ds_`-prefixed ledger tables) uses the pool `open()` returns, whose
+connections already have the store's `schema` on their search_path.
 """
 
 from __future__ import annotations
@@ -47,14 +47,6 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER NOT NULL DEFAULT 0, claimed_until TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
-CREATE TABLE IF NOT EXISTS mirror_ledger (
-    key TEXT PRIMARY KEY, document_uid TEXT, action TEXT, version BIGINT
-);
-CREATE TABLE IF NOT EXISTS dead_letters (
-    entry_id TEXT PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
-    version BIGINT NOT NULL, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL, attempts INTEGER NOT NULL,
-    claimed_until TIMESTAMPTZ, error_type TEXT NOT NULL, message TEXT NOT NULL, dead_count INTEGER NOT NULL
-);
 """
 
 _SCHEMA_LOCK = 0x646F6D7374  # pg_advisory_xact_lock key serialising concurrent ensure_schema calls
