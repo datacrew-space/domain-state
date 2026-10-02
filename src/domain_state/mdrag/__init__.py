@@ -2,7 +2,27 @@
 mdrag's public knowledge API. The core package imports nothing from here."""
 
 from domain_state.mdrag.client import MdragClient, MdragCredential
-from domain_state.mdrag.mirror import CitationMirrorHandler, MirrorCaller
-from domain_state.mdrag.resolver import MdragSourceResolver
+from domain_state.mdrag.mirror import (
+    CitationMirrorHandler,
+    DeadLetter,
+    InMemoryDeadLetters,
+    InMemoryMirrorLedger,
+    MirrorCaller,
+    MirrorLedger,
+    MirrorRecord,
+)
+from domain_state.mdrag.resolver import CredentialFor, MdragSourceResolver
 
-__all__ = ["CitationMirrorHandler", "MdragClient", "MdragCredential", "MdragSourceResolver", "MirrorCaller"]
+__all__ = [
+    "CitationMirrorHandler",
+    "CredentialFor",
+    "DeadLetter",
+    "InMemoryDeadLetters",
+    "InMemoryMirrorLedger",
+    "MdragClient",
+    "MdragCredential",
+    "MdragSourceResolver",
+    "MirrorCaller",
+    "MirrorLedger",
+    "MirrorRecord",
+]

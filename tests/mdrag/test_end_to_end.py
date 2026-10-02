@@ -31,11 +31,15 @@ class Hunt(Aggregate):
     findings: list[Finding] = Field(default_factory=list)
 
 
+async def credential_for(_ctx) -> MdragCredential:
+    return CREDENTIAL
+
+
 def build(clock, fake: FakeMdrag) -> DomainService:
     client = MdragClient(fake.client())
     domain = Domain("hunting", roles=["owner", "agent:author"])
     hunts = domain.aggregate(Hunt, name="hunt")
-    hunts.item_hook(quotation_in_source(MdragSourceResolver(client, CREDENTIAL), collection="findings"))
+    hunts.item_hook(quotation_in_source(MdragSourceResolver(client, credential_for), collection="findings"))
     hunts.outbox_producer(citation_mirror("findings"))
 
     async def caller(_entry) -> MirrorCaller:
@@ -68,13 +72,6 @@ async def _status(service, hunt, item_id) -> str:
     return (await service.get_item("hunt", hunt, "findings", item_id, OWNER)).item["citation_status"]
 
 
-@pytest.fixture
-def fake() -> FakeMdrag:
-    fake = FakeMdrag()
-    fake.readable.add("col-mirror")
-    return fake
-
-
 async def test_conformance_12_a_quotation_not_in_its_source_is_refused(clock, fake):
     doc = fake.add_document(TEXT)
     service = build(clock, fake)
@@ -94,9 +91,8 @@ async def test_conformance_12_a_still_ingesting_source_is_kept_pending_and_compl
     assert await _status(service, hunt, item_id) == "pending_source"
     assert fake.annotations == {}  # nothing is mirrored while pending
 
-    uid = next(iter(fake.docs))
-    fake.docs[uid].update(content=TEXT, chunk_count=1, passages=[TEXT])  # ingest finished
-    resolved = await MdragSourceResolver(MdragClient(fake.client()), CREDENTIAL).resolve(doc, "col-1")
+    fake.finish_ingest(doc, TEXT)  # ingest finished
+    resolved = await MdragSourceResolver(MdragClient(fake.client()), credential_for).resolve(doc, "col-1", ctx())
     await service.complete_pending("hunt", hunt, item_id, {doc: resolved}, ctx())
 
     assert await _status(service, hunt, item_id) == "recorded"

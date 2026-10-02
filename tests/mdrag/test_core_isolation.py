@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "src"
+CORE = SRC / "domain_state"
 
 
 def test_importing_the_core_does_not_load_the_extra_or_its_http_client():
@@ -19,10 +21,23 @@ def test_importing_the_core_does_not_load_the_extra_or_its_http_client():
     subprocess.run([sys.executable, "-c", code], check=True, env={"PYTHONPATH": str(SRC)})
 
 
-def test_no_core_module_names_the_extra():
+def _imports(path: Path) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            names += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            names.append(module)
+            names += [f"{module}.{a.name}" for a in node.names]
+    return names
+
+
+def test_no_core_module_imports_the_extra_at_any_depth():
     offenders = [
-        p.name
-        for p in (SRC / "domain_state").glob("*.py")
-        if "domain_state.mdrag" in p.read_text() or "from domain_state import mdrag" in p.read_text()
+        str(p.relative_to(CORE))
+        for p in CORE.rglob("*.py")
+        if "mdrag" not in p.relative_to(CORE).parts[:1]
+        and any(n == "domain_state.mdrag" or n.startswith("domain_state.mdrag.") for n in _imports(p))
     ]
     assert offenders == []

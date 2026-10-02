@@ -17,9 +17,12 @@ from domain_state.mdrag.errors import (
     MdragCollectionAccessDeniedError,
     MdragContractError,
     MdragCredentialRejectedError,
+    MdragKindRefusedError,
     MdragNotFoundError,
     MdragRefusedError,
     MdragUnavailableError,
+    MdragUnprocessableError,
+    MdragWriteDeniedError,
 )
 
 APP_CREDENTIAL_HEADER = "X-DC-App-Credential"
@@ -45,7 +48,6 @@ class MdragCredential:
 class DocumentSummary:
     id: str
     document_uid: str
-    chunk_count: int | None
 
 
 @dataclass(frozen=True)
@@ -53,7 +55,6 @@ class DocumentDetail:
     id: str
     document_uid: str
     content: str
-    chunk_count: int | None
 
 
 class MdragClient:
@@ -71,10 +72,19 @@ class MdragClient:
             "GET",
             "/api/v1/documents",
             credential,
-            params={"collection_id": collection_id, "page": page, "page_size": LIST_PAGE_SIZE},
+            params={
+                "collection_id": collection_id,
+                "page": page,
+                "page_size": LIST_PAGE_SIZE,
+                # Source Documents only, oldest first: a Document edited or added mid-scan cannot shift a page
+                # past the one being looked for. Replaces a read by `_id`, which mdrag lacks (mdrag#1923).
+                "include_annotations": "false",
+                "sort_by": "created_at",
+                "sort_order": "asc",
+            },
         )
         try:
-            rows = [DocumentSummary(r["id"], r["document_uid"], r.get("chunk_count")) for r in body["documents"]]
+            rows = [DocumentSummary(r["id"], r["document_uid"]) for r in body["documents"]]
             return rows, int(body["total"])
         except (KeyError, TypeError) as exc:
             raise MdragContractError(f"GET /documents: unexpected body ({exc!r})") from exc
@@ -82,7 +92,7 @@ class MdragClient:
     async def get_document(self, credential: MdragCredential, document_uid: str) -> DocumentDetail:
         body = await self._request("GET", f"/api/v1/documents/{document_uid}", credential)
         try:
-            return DocumentDetail(body["id"], body["document_uid"], body.get("content") or "", body.get("chunk_count"))
+            return DocumentDetail(body["id"], body["document_uid"], body.get("content") or "")
         except (KeyError, TypeError) as exc:
             raise MdragContractError(f"GET /documents/{{uid}}: unexpected body ({exc!r})") from exc
 
@@ -123,7 +133,7 @@ class MdragClient:
         if response.status_code >= 500:
             raise MdragUnavailableError(f"{method} {path}: mdrag answered {response.status_code}")
         if response.status_code >= 400:
-            raise _refusal(method, path, response, forbidden_is_collection_access=method == "GET")
+            raise _refusal(method, path, response)
         try:
             body = response.json()
         except ValueError as exc:
@@ -133,9 +143,7 @@ class MdragClient:
         return body
 
 
-def _refusal(
-    method: str, path: str, response: httpx.Response, *, forbidden_is_collection_access: bool
-) -> MdragRefusedError:
+def _refusal(method: str, path: str, response: httpx.Response) -> MdragRefusedError:
     try:
         envelope = response.json()
     except ValueError:
@@ -150,13 +158,19 @@ def _refusal(
         "detail": detail,
         "trace_id": envelope.get("trace_id"),
     }
-    message = f"{method} {path}: {status} {facts['error_code'] or ''} {detail}".replace("  ", " ")
+    code = facts["error_code"] or ""
+    message = f"{method} {path}: {status} {code}".strip()  # never the detail: it can name another Collection
     if status == 404:
         return MdragNotFoundError(message, **facts)
     if status == 409:
         return MdragAnnotationCollectionConflictError(message, **facts)
-    if status == 403 and forbidden_is_collection_access:
-        return MdragCollectionAccessDeniedError(message, **facts)
+    if status == 422:
+        return MdragUnprocessableError(message, **facts)
+    if status == 403 and code.startswith(("owned_kind", "app_")):
+        return MdragKindRefusedError(message, **facts)
+    if status == 403 and code == "collection_access_denied":
+        cls = MdragCollectionAccessDeniedError if method == "GET" else MdragWriteDeniedError
+        return cls(message, **facts)
     if status in (401, 403):
         return MdragCredentialRejectedError(message, **facts)
     return MdragRefusedError(message, **facts)

@@ -5,23 +5,37 @@ The wire contract (do not change it without a migration; changing the key orphan
 - `kind` is the plugin's owned Annotation kind, fixed per handler.
 - `idempotency_key = "{aggregate_id}:{item_id}:{citation_id}"`. mdrag derives the Annotation's identity from
   `(kind, idempotency_key)`, so the same citation always lands on the same Annotation: a replay upserts.
+  (`citation_id` is bare 24 hex per spec R32; mdrag's own helper prefixes `cit_`: mdrag#1924 settles one format.)
 - the Annotation's Collection is stable per aggregate (mdrag refuses to move an Annotation between Collections).
-- `upsert` writes the Annotation, then unarchives it: an earlier withdraw archived it, and an upsert alone does not
-  bring it back.
-- `withdraw` archives it (reversible, drops out of search, keeps history); nothing is ever deleted.
+
+Delivery is at-least-once and unordered, so the handler keeps a `MirrorLedger`, one record per key holding the
+`document_uid` mdrag returned, the last delivered action and the commit version it came from:
+
+- an entry older than the ledger's version for its key is stale and dropped, so a deferred upsert replayed after a
+  later withdraw cannot bring the citation back (the ledger is the reconciliation against what was last delivered);
+- `upsert` writes the Annotation and, only if this key's last delivered action was a withdraw, unarchives it. It
+  never unarchives otherwise: mdrag archives an Annotation when its source Document is archived (#668), and that
+  is not ours to undo;
+- `withdraw` archives by the stored `document_uid`. It never re-posts the Annotation (that would re-verify the
+  quotation and 422 forever once the source drifted). A key with no stored uid was never mirrored: nothing to do.
+
+Workarounds for mdrag gaps (jaewilson07/mdrag#1924): no archive by `(kind, idempotency_key)` (hence the ledger),
+and an upsert does not carry `archived` (hence the conditional unarchive). The ledger MUST be durable in a host
+that restarts: a lost ledger loses the uid of every live mirror.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
 
 from domain_state.mdrag.client import MdragClient, MdragCredential
-from domain_state.mdrag.errors import MirrorPayloadError, MirrorPrincipalError
+from domain_state.mdrag.errors import MdragError, MirrorPayloadError, MirrorPrincipalError
 from domain_state.ports import OutboxEntry
 
 Provenance = Literal["reproducible", "ai_assisted", "human"]
+Action = Literal["upsert", "withdraw"]
 
 
 @dataclass(frozen=True)
@@ -40,12 +54,66 @@ host can look the original actor up from its op log and mint or exchange the cre
 
 CollectionForEntry = Callable[[OutboxEntry], str]
 
+
+@dataclass(frozen=True)
+class MirrorRecord:
+    """What was last delivered for one key. `document_uid` is None for a key withdrawn before it was mirrored."""
+
+    document_uid: str | None
+    action: Action
+    version: int
+
+
+class MirrorLedger(Protocol):
+    async def get(self, key: str) -> MirrorRecord | None: ...
+
+    async def put(self, key: str, record: MirrorRecord) -> None: ...
+
+
+class InMemoryMirrorLedger:
+    """For tests and single-process hosts that rebuild it from nothing. Production needs a durable one."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, MirrorRecord] = {}
+
+    async def get(self, key: str) -> MirrorRecord | None:
+        return self._records.get(key)
+
+    async def put(self, key: str, record: MirrorRecord) -> None:
+        self._records[key] = record
+
+
+@dataclass(frozen=True)
+class DeadLetter:
+    """An entry no retry can deliver. `message` is `str(error)`, which never carries mdrag's detail."""
+
+    entry_id: str
+    key: str
+    error_type: str
+    message: str
+
+
+DeadLetterSink = Callable[[OutboxEntry, MdragError], Awaitable[None]]
+
+
+@dataclass
+class InMemoryDeadLetters:
+    letters: list[DeadLetter] = field(default_factory=list)
+
+    async def __call__(self, entry: OutboxEntry, error: MdragError) -> None:
+        self.letters.append(DeadLetter(entry.id, entry.key, type(error).__name__, str(error)))
+
+
 _REQUIRED = ("aggregate_id", "item_id", "citation_id", "action", "citation")
 
 
 class CitationMirrorHandler:
-    """An `OutboxHandler` for `CITATION_MIRROR_TOPIC`. Raises on any failure so the outbox keeps the entry for
-    the repair relay; the service turns that into a warning, never a failed domain write."""
+    """An `OutboxHandler` for `CITATION_MIRROR_TOPIC`.
+
+    A transient failure (mdrag down, credential expired, write not yet granted) raises, so the outbox keeps the
+    entry for the repair relay; the service turns that into a warning, never a failed domain write. A permanent one
+    (`MdragError.permanent`: bad payload, email principal, 409, 422, refused kind) is handed to `dead_letters` and
+    the entry is acknowledged, so it cannot retry forever."""
 
     def __init__(
         self,
@@ -55,27 +123,59 @@ class CitationMirrorHandler:
         collection_id: str | CollectionForEntry,
         caller: CallerForEntry,
         annotator_version: str,
+        ledger: MirrorLedger | None = None,
+        dead_letters: DeadLetterSink | None = None,
     ) -> None:
         self._client = client
         self._kind = kind
         self._collection = collection_id if callable(collection_id) else (lambda _entry: collection_id)
         self._caller = caller
         self._annotator_version = annotator_version
+        self.ledger: MirrorLedger = ledger if ledger is not None else InMemoryMirrorLedger()
+        self.dead_letters: DeadLetterSink = dead_letters if dead_letters is not None else InMemoryDeadLetters()
 
     async def handle(self, entry: OutboxEntry) -> None:
-        payload = entry.payload
-        missing = [k for k in _REQUIRED if k not in payload]
+        try:
+            await self._deliver(entry)
+        except MdragError as error:
+            if not error.permanent:
+                raise
+            await self.dead_letters(entry, error)
+
+    async def _deliver(self, entry: OutboxEntry) -> None:
+        p = entry.payload
+        missing = [k for k in _REQUIRED if k not in p]
         if missing:
             raise MirrorPayloadError(f"outbox entry {entry.id} lacks {', '.join(missing)}")
-        action = payload["action"]
+        action = p["action"]
         if action not in ("upsert", "withdraw"):
             raise MirrorPayloadError(f"outbox entry {entry.id}: unknown mirror action {action!r}")
+        key = f"{p['aggregate_id']}:{p['item_id']}:{p['citation_id']}"
+        record = await self.ledger.get(key)
+        if record is not None and (
+            entry.version < record.version or (entry.version == record.version and record.action == action)
+        ):
+            return  # stale, or already delivered
         caller = await self._caller(entry)
         _require_principal_id(caller.principal_id)
-        document_uid = await self._client.upsert_annotation(caller.credential, self._annotation(entry, caller))
-        await self._client.set_archived(caller.credential, document_uid, archived=action == "withdraw")
+        if action == "withdraw":
+            await self._withdraw(key, record, entry, caller)
+        else:
+            await self._upsert(key, record, entry, caller)
 
-    def _annotation(self, entry: OutboxEntry, caller: MirrorCaller) -> dict[str, Any]:
+    async def _upsert(self, key: str, record: MirrorRecord | None, entry: OutboxEntry, caller: MirrorCaller) -> None:
+        uid = await self._client.upsert_annotation(caller.credential, self._annotation(key, entry, caller))
+        if record is not None and record.action == "withdraw":
+            await self._client.set_archived(caller.credential, uid, archived=False)
+        await self.ledger.put(key, MirrorRecord(uid, "upsert", entry.version))
+
+    async def _withdraw(self, key: str, record: MirrorRecord | None, entry: OutboxEntry, caller: MirrorCaller) -> None:
+        uid = record.document_uid if record is not None else None
+        if uid is not None:
+            await self._client.set_archived(caller.credential, uid, archived=True)
+        await self.ledger.put(key, MirrorRecord(uid, "withdraw", entry.version))
+
+    def _annotation(self, key: str, entry: OutboxEntry, caller: MirrorCaller) -> dict[str, Any]:
         p = entry.payload
         citation = p["citation"]
         support = {
@@ -83,11 +183,11 @@ class CitationMirrorHandler:
             "polarity": citation.get("polarity", "supports"),
             "quotation": citation["quotation"],
             "locator": citation.get("locator"),
-            "content_hash": citation.get("content_hash"),
+            "content_hash": None,  # mdrag pins the cited Document's own hash; ours would be a different function
         }
         return {
             "kind": self._kind,
-            "idempotency_key": f"{p['aggregate_id']}:{p['item_id']}:{p['citation_id']}",
+            "idempotency_key": key,
             "collection_id": self._collection(entry),
             "annotates": [support],
             "payload": {
