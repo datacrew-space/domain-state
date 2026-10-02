@@ -14,11 +14,14 @@ from domain_state.errors import (
     TransitionNotAllowedError,
     ValidationFailedError,
 )
+from domain_state.fields import immutable
 from domain_state.model import Aggregate
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
 from domain_state.standard_items import (
     DecisionRequest,
+    EnqueueRunArgs,
+    RequestDecisionArgs,
     RunRecord,
     register_decision_requests,
     register_run_records,
@@ -200,3 +203,104 @@ def test_answered_iff_there_is_an_answer():
         DecisionRequest(question="q", status="answered")
     with pytest.raises(ValidationError):
         DecisionRequest(question="q", answer={"text": "t", "answered_by": "operator", "actor": "u"})
+
+
+# --- subclass-field hook ----------------------------------------------------------------------------
+
+
+class StageRun(RunRecord):
+    stage: str = immutable()
+    checkpoint_kind: str = immutable()
+
+
+class StageEnqueueArgs(EnqueueRunArgs):
+    stage: str
+    checkpoint_kind: str
+
+
+class ScopedDecision(DecisionRequest):
+    stage: str = immutable()
+
+
+class ScopedRequestArgs(RequestDecisionArgs):
+    stage: str
+
+
+class StagePipeline(Aggregate):
+    title: str
+    runs: list[StageRun] = Field(default_factory=list)
+    decisions: list[ScopedDecision] = Field(default_factory=list)
+
+
+stage_pipelines = domain.aggregate(StagePipeline, name="stage_pipeline")
+register_run_records(stage_pipelines, enqueue_args=StageEnqueueArgs)
+register_decision_requests(stage_pipelines, request_args=ScopedRequestArgs)
+
+
+async def _stage_pipeline(service) -> str:
+    return (await service.create("stage_pipeline", {"title": "Hunt"}, ctx())).aggregate_id
+
+
+async def _sverb(service, pid, name, principal=ORCHESTRATOR, item_id=None, collection=None, **args):
+    return await service.call_verb(
+        "stage_pipeline", pid, name, ctx(principal), collection=collection, item_id=item_id, args=args
+    )
+
+
+async def test_enqueue_run_stores_the_subclass_fields_and_rerun_copies_them(service):
+    pid = await _stage_pipeline(service)
+    result = await _sverb(service, pid, "enqueue_run", kind="gather", stage="search", checkpoint_kind="query")
+    run = result.changed[0].id
+    item = (await service.get_item("stage_pipeline", pid, "runs", run, OWNER)).item
+    assert item["stage"] == "search" and item["checkpoint_kind"] == "query" and item["status"] == "queued"
+    await _sverb(service, pid, "finish_run", item_id=run, collection="runs", status="failed")
+    again = await _sverb(service, pid, "rerun_run", item_id=run, collection="runs")
+    copy = (await service.get_item("stage_pipeline", pid, "runs", again.changed[0].id, OWNER)).item
+    assert copy["stage"] == "search" and copy["checkpoint_kind"] == "query" and copy["rerun_of"] == run
+
+
+async def test_enqueue_run_still_requires_the_subclass_fields(service):
+    pid = await _stage_pipeline(service)
+    with pytest.raises(ValidationFailedError):
+        await _sverb(service, pid, "enqueue_run", kind="gather")
+
+
+async def test_truthful_answer_still_applies_to_a_subclass_with_required_fields(service):
+    pid = await _stage_pipeline(service)
+    asked = await _sverb(service, pid, "request_decision", question="go?", stage="search")
+    decision = asked.changed[0].id
+    item = (await service.get_item("stage_pipeline", pid, "decisions", decision, OWNER)).item
+    assert item["stage"] == "search"
+    version = (await service.get("stage_pipeline", pid, OWNER)).version
+    forged = {"answer": {"text": "yes", "answered_by": "operator", "actor": "someone-else"}}
+    with pytest.raises(GuardFailedError) as err:
+        await service.transition(
+            "stage_pipeline",
+            pid,
+            "answer",
+            ctx(OWNER, base_version=version),
+            collection="decisions",
+            item_id=decision,
+            fields=forged,
+        )
+    assert err.value.guard == "truthful_answer"
+    await _sverb(service, pid, "answer_decision", OWNER, item_id=decision, collection="decisions", text="yes")
+    done = (await service.get_item("stage_pipeline", pid, "decisions", decision, OWNER)).item
+    assert done["answer"]["actor"] == OWNER.actor_id
+
+
+def test_registration_rejects_a_subclass_whose_required_fields_the_args_do_not_cover():
+    bad = domain.aggregate(StagePipeline, name="stage_pipeline_bad")
+    with pytest.raises(TypeError, match="stage"):
+        register_run_records(bad)
+    with pytest.raises(TypeError, match="stage"):
+        register_decision_requests(bad)
+
+
+def test_registration_rejects_args_that_are_not_a_subclass_or_add_unknown_fields():
+    class Unknown(EnqueueRunArgs):
+        nope: str
+
+    at = domain.aggregate(Pipeline, name="pipeline_unknown")
+    with pytest.raises(TypeError, match="nope"):
+        register_run_records(at, enqueue_args=Unknown)

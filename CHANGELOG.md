@@ -11,6 +11,10 @@
 
 ### Added
 
+- `register_run_records(..., enqueue_args=)` and `register_decision_requests(..., request_args=)`: a subclass of
+  the library's args model supplies the extra required fields of a `RunRecord` / `DecisionRequest` subclass, so
+  an app keeps the library verbs and the `truthful_answer` guard. `rerun_run` copies the extras. Mismatches raise
+  `TypeError` at registration. Existing callers are unchanged.
 - Optional extra `domain-state[mdrag]` (`domain_state.mdrag`): `MdragClient`, `MdragSourceResolver`,
   `CitationMirrorHandler` with a required `MirrorLedger` and dead-letter sink, `replay_dead_letters`, and named
   errors. The core imports nothing from it.
