@@ -1,6 +1,6 @@
 # Design note: server-set fields stamped by a verb (not implemented)
 
-Status: proposal for decision. Nothing here is built. Origin: Pattern Hunter's `StageRun` needs `requested_by`,
+Status: **decided 2026-10-02: a declared `stamped` field class, not option C below.** A `stamped` field is set once by the engine from the `Principal` at creation and is immutable afterwards, so no verb handler has to remember to stamp it and no caller or role can write it. This keeps `derived` meaning "computed, recomputable" and replaces the three options below. Still to specify and build: the R9 wording, the field class, and whether it may hold any server-fixed value (timestamp, `agent_run_id`) or only principal ids. The options below stay as the record of what was considered. Nothing here is built. Origin: Pattern Hunter's `StageRun` needs `requested_by`,
 taken from the credential (R21), written once at enqueue.
 
 ## The gap
