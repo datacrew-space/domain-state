@@ -18,7 +18,7 @@ Mutual exclusion (`exclusive(key)`) is the same model on both backends: a lease 
   of this process queues on an in-process lock first, so only one of them polls the database.
 - While the block runs, a heartbeat renews the lease every `lease_seconds / 3`. No connection or transaction is
   held across the block, so the mdrag call never pins a pool connection.
-- Every write (`intend`, `put`) is fenced: in one transaction it checks that the lease row still names this
+- Every write (`intend`, `put`, `abandon`) is fenced: in one transaction it checks that the lease row still names this
   holder's owner and token and has not expired (locking that row, on Postgres), then writes. A holder that stalled
   past its lease gets `MirrorLeaseLostError` and writes nothing, since another worker may hold the key by then.
 - Releasing expires the row (it keeps its token, so tokens only grow). A worker that dies holding a lease frees
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 import uuid
@@ -53,6 +54,8 @@ from domain_state.mdrag.errors import (
 from domain_state.mdrag.mirror import Action, DeadLetter, MirrorIntent, MirrorLease, MirrorRecord
 from domain_state.ports import OutboxEntry
 
+_log = logging.getLogger(__name__)
+
 _POLL_FIRST, _POLL_MAX = 0.02, 0.25  # seconds between attempts on a key another worker holds
 
 
@@ -66,6 +69,7 @@ class _Backend(Protocol):
     async def put(self, key: str, owner: str, token: int, record: MirrorRecord) -> bool: ...
     async def intend(self, key: str, owner: str, token: int, intent: MirrorIntent) -> bool: ...
     async def pending_upsert(self, key: str, before_version: int) -> MirrorIntent | None: ...
+    async def abandon(self, key: str, owner: str, token: int, intent: MirrorIntent) -> bool: ...
     async def bury(self, entry: OutboxEntry, error: MdragError) -> None: ...
     async def buried(self) -> list[tuple[DeadLetter, int]]: ...
     async def exhume(self, entry_id: str, dead_count: int) -> None: ...
@@ -86,7 +90,8 @@ def _backend_for(store: Any) -> _Backend:
 class StoreMirrorLedger:
     """A `MirrorLedger` over a `SqliteStore` or `PostgresStore`. See the module docstring for the lease.
 
-    `lease_seconds` bounds how long a key stays blocked after its holder dies; a live holder renews it."""
+    `lease_seconds` bounds how long a key stays blocked after its holder dies; a live holder renews it.
+    `exclusive` is not reentrant: a task already holding a key that enters `exclusive(key)` again waits for itself."""
 
     def __init__(self, store: Any, *, lease_seconds: float = 30.0) -> None:
         self._backend = _backend_for(store)
@@ -168,15 +173,23 @@ class StoreMirrorLedger:
 
     async def _heartbeat(self, lease: _StoreLease) -> None:
         """Renew the lease while the block runs, until a renewal finds it lost (expired or taken over). A renewal
-        that fails (a database blip) is retried on the next beat; the last failure is kept on the lease, and a write
-        that then finds the lease lost raises `MirrorLeaseLostError` chained to it."""
+        that fails (a database blip) is logged as a warning and retried on the next beat; the last failure is also
+        kept on the lease, and a write that then finds the lease lost raises `MirrorLeaseLostError` chained to it.
+        It catches `Exception` because the database errors differ per backend (sqlite3, asyncpg, OSError); a
+        programming error surfaces the same way, in the log and on the lease."""
         while True:
             await asyncio.sleep(self._lease / 3)
             try:
                 if not await self._backend.renew(lease.key, lease.owner, lease.token, self._lease):
                     return
-            except Exception as error:  # noqa: BLE001  (kept on the lease and raised from its next failed write)
+            except Exception as error:  # noqa: BLE001  (logged, kept on the lease, raised from its next failed write)
                 lease.heartbeat_error = error
+                _log.warning(
+                    "renewing the lease on mirror key %r failed (%s); retrying in %.1fs",
+                    lease.key,
+                    type(error).__name__,
+                    self._lease / 3,
+                )
 
 
 class _StoreLease:
@@ -203,6 +216,10 @@ class _StoreLease:
 
     async def pending_upsert(self, before_version: int) -> MirrorIntent | None:
         return await self._backend.pending_upsert(self.key, before_version)
+
+    async def abandon(self, intent: MirrorIntent) -> None:
+        if not self.held or not await self._backend.abandon(self.key, self.owner, self.token, intent):
+            raise self._lost()
 
     def _lost(self) -> MirrorLeaseLostError:
         why = "its exclusive block has exited" if not self.held else "the lease expired or was taken over"
@@ -397,6 +414,19 @@ class _SqliteBackend:
         )
         return None if row is None else MirrorIntent("upsert", row[0], json.loads(row[1]) if row[1] else None)
 
+    async def abandon(self, key: str, owner: str, token: int, intent: MirrorIntent) -> bool:
+        def run(conn: sqlite3.Connection) -> bool:
+            with _immediate(conn):
+                if conn.execute(_SQLITE_HELD, (key, owner, token, time.time())).fetchone() is None:
+                    return False
+                conn.execute(
+                    "DELETE FROM ds_mirror_intents WHERE key = ? AND version = ? AND action = ?",
+                    (key, intent.version, intent.action),
+                )
+                return True
+
+        return await self._call(run)
+
     async def bury(self, entry: OutboxEntry, error: MdragError) -> None:
         await self._call(
             lambda conn: conn.execute(
@@ -563,6 +593,19 @@ class _PostgresBackend:
         if row is None:
             return None
         return MirrorIntent("upsert", row["version"], json.loads(row["request"]) if row["request"] else None)
+
+    async def abandon(self, key: str, owner: str, token: int, intent: MirrorIntent) -> bool:
+        pool = await self._pool()
+        async with pool.acquire() as conn, conn.transaction():
+            if await conn.fetchval(_POSTGRES_HELD, key, owner, token) is None:
+                return False
+            await conn.execute(
+                "DELETE FROM ds_mirror_intents WHERE key = $1 AND version = $2 AND action = $3",
+                key,
+                intent.version,
+                intent.action,
+            )
+            return True
 
     async def bury(self, entry: OutboxEntry, error: MdragError) -> None:
         pool = await self._pool()

@@ -21,11 +21,19 @@ Delivery is at-least-once and unordered, so the handler keeps a `MirrorLedger`, 
   unless an earlier upsert is still in flight (below).
 
 Lost responses. Before each mdrag call the handler commits an in-flight intent for `(key, version, action)` (an
-upsert's intent keeps the request it posts), and the `put` that records the outcome clears it. If mdrag commits an
+upsert's intent keeps the request it posts), and the `put` that records the outcome clears it. An upsert that mdrag
+refuses (any 4xx) committed nothing, so its intent is abandoned before the error propagates, unless an earlier
+attempt of the same upsert left it (that attempt may have landed). If mdrag commits an
 upsert but its response is lost, the ledger has no uid and the intent survives. A withdraw that then arrives first
-re-posts that idempotent upsert to learn the uid, and archives it. If that re-post 422s, the cited Document or its
-quotation is gone, so mdrag's cascade (#668) or the drift path already hides the Annotation: the withdraw is recorded
-as done. Archive by `(kind, idempotency_key)` (mdrag#1924) would replace the re-post.
+re-posts that idempotent upsert to learn the uid, and archives it. If the re-post is refused:
+
+- 422 `cited_document_not_found`: the cited Document is gone, and mdrag's archive cascade (#668) has already hidden
+  the Annotation. The withdraw is recorded as done.
+- any other refusal (e.g. 422 `citation_quote_not_found` after the source drifted): the Annotation may still be
+  live, and nothing here can archive it. The error propagates, so the withdraw is dead-lettered (or retried, if
+  transient) with its intents kept, and a replay posts again.
+
+Archive by `(kind, idempotency_key)` (mdrag#1924) would replace the re-post.
 
 Workarounds for mdrag gaps (jaewilson07/mdrag#1924): no archive by `(kind, idempotency_key)` (hence the ledger and
 the intents), and an upsert does not carry `archived` (hence the conditional unarchive). The ledger MUST be durable
@@ -44,12 +52,15 @@ from domain_state.mdrag.client import MdragClient, MdragCredential
 from domain_state.mdrag.errors import (
     MdragError,
     MdragNotFoundError,
+    MdragRefusedError,
     MdragUnprocessableError,
     MirrorLeaseLostError,
     MirrorPayloadError,
     MirrorPrincipalError,
 )
 from domain_state.ports import OutboxEntry
+
+_CITED_DOCUMENT_GONE = "cited_document_not_found"  # mdrag's 422 when an Annotation cites no live Document
 
 Provenance = Literal["reproducible", "ai_assisted", "human"]
 Action = Literal["upsert", "withdraw"]
@@ -98,8 +109,9 @@ class MirrorLease(Protocol):
     - `intend(intent)` commits the intent before it returns, in its own transaction.
     - `put(record)` commits the record and clears every intent up to `record.version`, before it returns.
     - `pending_upsert(before_version)` is the newest upsert intent older than `before_version`, if any.
+    - `abandon(intent)` deletes that one intent: its mdrag call was refused, so nothing of it is in flight.
 
-    `intend` and `put` raise `MirrorLeaseLostError`, writing nothing, once the lease is not held: the block has
+    `intend`, `put` and `abandon` raise `MirrorLeaseLostError`, writing nothing, once the lease is not held: the block has
     exited, or the lease expired and another worker may hold the key."""
 
     async def get(self) -> MirrorRecord | None: ...
@@ -110,6 +122,8 @@ class MirrorLease(Protocol):
 
     async def pending_upsert(self, before_version: int) -> MirrorIntent | None: ...
 
+    async def abandon(self, intent: MirrorIntent) -> None: ...
+
 
 class MirrorLedger(Protocol):
     """Durable, per-key state of the mirror. Contract:
@@ -118,7 +132,8 @@ class MirrorLedger(Protocol):
       around its read, its mdrag call and its write, and yields the `MirrorLease` all writes go through. Without
       it a stale upsert and a withdraw of one key can run together, both read the old record, and the loser's
       side effect survives. Holding a key must not hold a database connection or transaction across the mdrag
-      call; a store-backed ledger uses a lease row with a fencing token (`StoreMirrorLedger`).
+      call; a store-backed ledger uses a lease row with a fencing token (`StoreMirrorLedger`). It is not reentrant:
+      a task that enters `exclusive(key)` again for a key it already holds waits for itself, forever.
     - `get(key)` reads the committed record, holding nothing.
     - A ledger lost on restart loses the uid of every live mirror, so a host that restarts needs a store-backed
       one (`StoreMirrorLedger`, beside the outbox). `InMemoryMirrorLedger` is a test helper, not for production.
@@ -179,6 +194,13 @@ class _InMemoryLease:
             i for i in self._ledger._intents.get(self._key, []) if i.action == "upsert" and i.version < before_version
         ]
         return max(upserts, key=lambda i: i.version, default=None)
+
+    async def abandon(self, intent: MirrorIntent) -> None:
+        self._check()
+        intents = self._ledger._intents.get(self._key, [])
+        self._ledger._intents[self._key] = [
+            i for i in intents if (i.version, i.action) != (intent.version, intent.action)
+        ]
 
 
 @dataclass(frozen=True)
@@ -278,8 +300,18 @@ class CitationMirrorHandler:
         self, lease: MirrorLease, key: str, record: MirrorRecord | None, entry: OutboxEntry, caller: MirrorCaller
     ) -> None:
         request = self._annotation(key, entry, caller)
-        await lease.intend(MirrorIntent("upsert", entry.version, request))
-        uid = await self._client.upsert_annotation(caller.credential, request)
+        intent = MirrorIntent("upsert", entry.version, request)
+        earlier = await lease.pending_upsert(entry.version + 1)
+        retried = earlier is not None and earlier.version == entry.version  # an earlier attempt's response was lost
+        await lease.intend(intent)
+        try:
+            uid = await self._client.upsert_annotation(caller.credential, request)
+        except MdragRefusedError:
+            # mdrag answered and committed nothing, so unless an earlier attempt of this upsert may have landed, it
+            # is not in flight: a later withdraw of the key must not re-post it (dead-lettered or retried)
+            if not retried:
+                await lease.abandon(intent)
+            raise
         if record is not None and record.action == "withdraw":
             await self._client.set_archived(caller.credential, uid, archived=False)
         await lease.put(MirrorRecord(uid, "upsert", entry.version))
@@ -300,17 +332,19 @@ class CitationMirrorHandler:
 
     async def _uid_of_lost_upsert(self, lease: MirrorLease, entry: OutboxEntry, caller: MirrorCaller) -> str | None:
         """The uid of an earlier upsert of this key whose response was lost (mdrag may have committed it), learned
-        by posting the same idempotent request again. None when no upsert is in flight."""
+        by posting the same idempotent request again. None when no upsert is in flight, or when the cited Document
+        is gone (mdrag's archive cascade, #668, already hid the Annotation). Any other refusal propagates: the
+        Annotation may still be live, so the withdraw is not done, and its intents stay for a replay.
+        Archive by (kind, idempotency_key) would replace this (jaewilson07/mdrag#1924)."""
         pending = await lease.pending_upsert(entry.version)
         if pending is None or pending.request is None:
             return None
         try:
             return await self._client.upsert_annotation(caller.credential, pending.request)
-        except MdragUnprocessableError:
-            # mdrag re-verified the quotation and refused: the cited Document or the quotation is gone, so the
-            # archive cascade (#668) or the drift path already hides the Annotation. Nothing left to archive.
-            # Archive by (kind, idempotency_key) would make this exact (jaewilson07/mdrag#1924).
-            return None
+        except MdragUnprocessableError as error:
+            if error.error_code == _CITED_DOCUMENT_GONE:
+                return None
+            raise
 
     def _annotation(self, key: str, entry: OutboxEntry, caller: MirrorCaller) -> dict[str, Any]:
         p = entry.payload

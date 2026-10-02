@@ -20,15 +20,19 @@
   `exclusive(key)` is a lease row with a fencing token on both backends, renewed while held (`lease_seconds`,
   default 30) and released on cancel; it yields a `MirrorLease`, and ledger writes go only through it
   (`MirrorLeaseLostError` once the lease is not held). An in-flight intent committed before each mdrag call lets a
-  withdraw that overtakes a lost upsert response still archive the Annotation. `dead_letters.letters()` and
+  withdraw that overtakes a lost upsert response still archive the Annotation; an upsert mdrag refuses abandons its
+  intent, and a re-post refused for anything but `cited_document_not_found` dead-letters the withdraw with its
+  intents kept, for replay. `exclusive` is not reentrant within a task. `dead_letters.letters()` and
   `.replay(handler)` survive a restart. New `UnsupportedLedgerStoreError`, `MirrorLeaseLostError`,
   `CorruptMirrorRecordError`, `MirrorIntent`, `MirrorLease`; `SqliteStore.run_with_connection` for extensions.
 
 ### Migration (deployments that ran a build with #13's ledger)
 
 The mirror's tables were renamed and the Postgres ledger's columns tightened. They are not migrated automatically,
-because the old generic names (`mirror_ledger`, `dead_letters`, `mirror_locks`) could belong to the host. With the
-relay stopped, on Postgres (in the store's schema):
+because the old generic names (`mirror_ledger`, `dead_letters`, `mirror_locks`) could belong to the host. Run this
+**before the new version first uses the store**: its first use creates empty `ds_` tables, after which the renames
+below fail (the old rows would then have to be copied in with `INSERT ... SELECT` instead). With the relay stopped,
+on Postgres (in the store's schema):
 
 ```sql
 DELETE FROM mirror_ledger WHERE action IS NULL;  -- lock placeholders
@@ -40,5 +44,5 @@ ALTER TABLE dead_letters RENAME TO ds_dead_letters;
 
 On SQLite: `ALTER TABLE mirror_ledger RENAME TO ds_mirror_ledger; ALTER TABLE dead_letters RENAME TO
 ds_dead_letters; DROP TABLE mirror_locks;` (the action check is added on new files only). The missing tables are
-created on first use. `MirrorLedger` implementations must now yield a `MirrorLease` from `exclusive` and drop
-`put` from the ledger itself.
+created on first use. `MirrorLedger` implementations must now yield a `MirrorLease` (`get`, `intend`, `put`,
+`pending_upsert`, `abandon`) from `exclusive` and drop `put` from the ledger itself.

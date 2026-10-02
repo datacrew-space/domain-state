@@ -11,20 +11,25 @@ import time
 import pytest
 
 from domain_state.mdrag import InMemoryMirrorLedger, MirrorLeaseLostError, MirrorRecord
-from tests.mdrag.durable_support import handler_over, lost_response_client, slow_ingest_client
+from domain_state.mdrag.errors import MdragUnavailableError, MdragWriteDeniedError
+from tests.mdrag.durable_support import INGEST, handler_over, lost_response_client, slow_ingest_client
 from tests.mdrag.test_mirror import TEXT, citation, entry, handler_for
 from tests.postgres_support import needs_postgres, postgres_store
 
 # --- 1. A lost upsert response, then the withdraw arrives first ---------------------------------------------
 
 
+async def deliver_with_lost_response(fake, opened, upsert) -> None:
+    """Inline delivery of `upsert`: mdrag commits the Annotation, the response is lost, the outbox keeps it."""
+    with pytest.raises(MdragUnavailableError):
+        await handler_over(fake, opened, lost_response_client(fake)).handle(upsert)
+    assert len(fake.live_annotations()) == 1
+
+
 async def test_a_withdraw_that_overtakes_a_lost_upsert_response_still_archives_the_annotation(database, fake):
     doc = fake.add_document(TEXT)
     c = citation(doc)
-    # inline delivery of v1: mdrag commits the Annotation, the response is lost, so the outbox keeps the entry
-    with pytest.raises(Exception):  # noqa: B017  (transient: MdragUnavailableError)
-        await handler_over(fake, await database.open(), lost_response_client(fake)).handle(entry("upsert", c))
-    assert len(fake.live_annotations()) == 1
+    await deliver_with_lost_response(fake, await database.open(), entry("upsert", c))
 
     # v2's withdraw is delivered (inline, on the next commit) before the relay retries v1, by a restarted host
     await handler_over(fake, await database.open()).handle(entry("withdraw", c, version=2))
@@ -42,7 +47,7 @@ async def test_the_in_memory_ledger_also_archives_after_a_lost_upsert_response(f
     ledger = InMemoryMirrorLedger()
     lost = handler_for(fake, ledger=ledger)
     lost._client = lost_response_client(fake)
-    with pytest.raises(Exception):  # noqa: B017
+    with pytest.raises(MdragUnavailableError):
         await lost.handle(entry("upsert", c))
 
     await handler_for(fake, ledger=ledger).handle(entry("withdraw", c, version=2))
@@ -50,21 +55,116 @@ async def test_the_in_memory_ledger_also_archives_after_a_lost_upsert_response(f
     assert fake.live_annotations() == []
 
 
-async def test_a_withdraw_after_a_lost_upsert_whose_quotation_has_since_drifted_is_done_not_dead_lettered(
+async def test_a_withdraw_whose_lost_upsert_no_longer_verifies_is_dead_lettered_and_replays_once_it_does(
     database, fake
 ):
     doc = fake.add_document(TEXT)
     c = citation(doc)
-    with pytest.raises(Exception):  # noqa: B017
-        await handler_over(fake, await database.open(), lost_response_client(fake)).handle(entry("upsert", c))
-    fake.edit_source(doc, "Entirely different now.")  # re-posting the upsert would now 422
+    await deliver_with_lost_response(fake, await database.open(), entry("upsert", c))
+    fake.edit_source(doc, "Entirely different now.")  # the re-post 422s citation_quote_not_found
 
     opened = await database.open()
     await handler_over(fake, opened).handle(entry("withdraw", c, version=2))
 
-    assert await opened.dead_letters.letters() == []
+    # drift hides nothing: the Annotation is still live, so the withdraw is not done
+    assert len(fake.live_annotations()) == 1
+    [letter] = await opened.dead_letters.letters()
+    assert letter.entry == entry("withdraw", c, version=2) and letter.error_type == "MdragUnprocessableError"
+    assert await opened.ledger.get(entry("upsert", c).key) is None  # nothing recorded: the intent is kept
+
+    # once it can be archived (here the quotation verifies again; mdrag#1924 makes it unconditional), replay
+    fake.edit_source(doc, TEXT)
+    assert await opened.dead_letters.replay(handler_over(fake, opened)) == 0  # none left
+
+    assert fake.live_annotations() == []
     record = await opened.ledger.get(entry("upsert", c).key)
-    assert record == MirrorRecord(None, "withdraw", 2)
+    assert record.action == "withdraw" and record.version == 2 and record.document_uid is not None
+
+
+async def test_a_withdraw_whose_lost_upsert_cites_a_document_gone_from_mdrag_is_done(database, fake):
+    doc = fake.add_document(TEXT)
+    c = citation(doc)
+    await deliver_with_lost_response(fake, await database.open(), entry("upsert", c))
+    fake.archive_source(doc)  # the cascade (#668) archives the Annotation
+    del fake.rows[next(u for u, r in fake.docs.items() if r["id"] == doc)]  # the re-post 422s cited_document_not_found
+
+    opened = await database.open()
+    await handler_over(fake, opened).handle(entry("withdraw", c, version=2))
+
+    assert fake.live_annotations() == [] and len(fake.annotations) == 1
+    assert await opened.dead_letters.letters() == []
+    assert await opened.ledger.get(entry("upsert", c).key) == MirrorRecord(None, "withdraw", 2)
+
+
+# --- 1b. A refused upsert is not in flight: its withdraw never re-posts it ----------------------------------
+
+
+async def test_a_withdraw_after_a_dead_lettered_upsert_is_a_no_op(database, fake):
+    doc = fake.add_document(TEXT)
+    c = citation(doc)
+    # the same key already lives in another Collection, so v1 is refused 409 and dead-lettered
+    await handler_for(fake, collection="col-other").handle(entry("upsert", c))
+    opened = await database.open()
+    await handler_over(fake, opened).handle(entry("upsert", c))
+    [refused] = await opened.dead_letters.letters()
+    assert refused.error_type == "MdragAnnotationCollectionConflictError"
+    posts = len(fake.calls("POST", INGEST))
+
+    await handler_over(fake, opened).handle(entry("withdraw", c, version=2))
+
+    assert len(fake.calls("POST", INGEST)) == posts  # no re-post
+    assert [letter.entry for letter in await opened.dead_letters.letters()] == [entry("upsert", c)]
+    assert await opened.ledger.get(entry("upsert", c).key) == MirrorRecord(None, "withdraw", 2)
+    assert len(fake.live_annotations()) == 1  # the other Collection's Annotation is not ours to touch
+
+
+async def test_a_withdraw_after_an_upsert_refused_transiently_is_a_no_op_not_a_retry_loop(database, fake):
+    doc = fake.add_document(TEXT)
+    c = citation(doc)
+    opened = await database.open()
+    handler = handler_over(fake, opened)
+    fake.writable.discard("col-mirror")  # the write grant has not landed yet: a bare 403, retryable
+    with pytest.raises(MdragWriteDeniedError):
+        await handler.handle(entry("upsert", c))
+    posts = len(fake.calls("POST", INGEST))
+
+    await handler.handle(entry("withdraw", c, version=2))  # still no grant: it must not need one
+    fake.writable.add("col-mirror")
+    await handler.handle(entry("upsert", c))  # the relay retries v1 at last: stale
+
+    assert len(fake.calls("POST", INGEST)) == posts
+    assert fake.annotations == {}
+    assert await opened.dead_letters.letters() == []
+    assert await opened.ledger.get(entry("upsert", c).key) == MirrorRecord(None, "withdraw", 2)
+
+
+async def test_a_refused_retry_of_an_upsert_whose_first_response_was_lost_keeps_it_in_flight(database, fake):
+    doc = fake.add_document(TEXT)
+    c = citation(doc)
+    opened = await database.open()
+    await deliver_with_lost_response(fake, opened, entry("upsert", c))  # committed by mdrag
+    handler = handler_over(fake, opened)
+    fake.writable.discard("col-mirror")
+    with pytest.raises(MdragWriteDeniedError):  # the relay's retry is refused, but the first attempt landed
+        await handler.handle(entry("upsert", c))
+    fake.writable.add("col-mirror")
+
+    await handler.handle(entry("withdraw", c, version=2))
+
+    assert fake.live_annotations() == []
+
+
+async def test_the_in_memory_ledger_also_drops_an_upsert_refused_transiently(fake):
+    doc = fake.add_document(TEXT)
+    c = citation(doc)
+    handler = handler_for(fake)
+    fake.writable.discard("col-mirror")
+    with pytest.raises(MdragWriteDeniedError):
+        await handler.handle(entry("upsert", c))
+
+    await handler.handle(entry("withdraw", c, version=2))
+
+    assert await handler.ledger.get(entry("upsert", c).key) == MirrorRecord(None, "withdraw", 2)
 
 
 # --- 2/3. Leases: renewed while held, fenced on write, released on cancel ----------------------------------
@@ -251,3 +351,31 @@ async def test_a_block_that_raises_keeps_its_own_error_when_the_release_also_fai
             store.close()  # the database goes away mid-block, so releasing the lease fails too
             raise RuntimeError("mdrag call failed")
     assert any("lease" in note for note in getattr(raised.value, "__notes__", []))
+
+
+async def test_each_failed_renewal_is_logged_and_the_heartbeat_keeps_trying(tmp_path, caplog):
+    import sqlite3
+
+    from domain_state.mdrag import StoreMirrorLedger
+    from domain_state.stores.sqlite import SqliteStore
+
+    ledger = StoreMirrorLedger(SqliteStore(str(tmp_path / "ds.db")), lease_seconds=0.3)
+    renew = ledger._backend.renew
+    failures = 0
+
+    async def blip(*args):
+        nonlocal failures
+        if failures < 1:
+            failures += 1
+            raise sqlite3.OperationalError("database is locked")
+        return await renew(*args)
+
+    ledger._backend.renew = blip
+    with caplog.at_level("WARNING", logger="domain_state.mdrag.durable"):
+        async with ledger.exclusive("k") as lease:
+            await asyncio.sleep(0.45)  # a failed beat, then renewals that keep the lease past its first expiry
+            await lease.put(MirrorRecord(None, "withdraw", 1))
+
+    renewals = [r for r in caplog.records if "renewing the lease" in r.getMessage()]
+    assert len(renewals) == 1
+    assert all("'k'" in r.getMessage() and "OperationalError" in r.getMessage() for r in renewals)
