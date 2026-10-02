@@ -15,3 +15,17 @@ Status: pre-release, built from dry runs against bid-buddy, the onlyalix blog an
 - **Building an mdrag knowledge-app plugin:** this spec is the registration contract (declared level, R13, R21, R22, R30c, R32 for owned kinds; the section 12 conformance tests as a release gate). See mdrag ADR 0056, `docs/adr/0056-knowledge-apps-are-plugins.md` (mdrag PR #1887), and the manifest in [mdrag#1871](https://github.com/jaewilson07/mdrag/issues/1871).
 - **Skills:** `define-domain-state` (new domain), `conform-to-domain-state` (existing API), `use-domain-state-api` (consuming one), in the umbrella `.agents/skills/`.
 - **Server template:** `apps/_template-domain-state` in `jaewilson07/infra-bonker`.
+
+## mdrag client (optional extra)
+
+`pip install "domain-state[mdrag]"` adds `domain_state.mdrag`, a client over mdrag's public knowledge API. The core
+never imports it.
+
+- `MdragSourceResolver(client, credential)` is the `SourceResolver` port: it reads a cited Document (by Mongo `_id`)
+  and its Passages and reports `ResolvedSource`, `Pending` (still ingesting) or `NotFound`.
+- `CitationMirrorHandler(client, kind=..., collection_id=..., caller=..., annotator_version=...)` is the outbox
+  handler for `CITATION_MIRROR_TOPIC`. `upsert` writes an Annotation keyed `{aggregate_id}:{item_id}:{citation_id}`
+  (a replay updates the same Annotation); `withdraw` archives it. A failure raises, the outbox keeps the entry, and
+  `DomainService.relay_outbox` replays it; the domain write is never failed.
+- The caller's credential is forwarded (`MdragCredential`); the Annotation's actor is the stable principal id
+  (`MirrorCaller.principal_id`), never an email.
