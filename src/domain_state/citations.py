@@ -10,7 +10,7 @@ How a domain uses it (see tests/test_citations.py for a whole domain):
   `CITATION_MIRROR_TOPIC` on the service, to mirror recorded citations as Annotations;
 - the host calls `DomainService.complete_pending(...)` when mdrag reports a Document finished ingesting.
 
-The mdrag adapter for `SourceResolver` is out of scope here; `FakeSourceResolver` stands in for tests and for
+The mdrag adapter for `SourceResolver` is the `domain-state[mdrag]` extra (`domain_state.mdrag`); `FakeSourceResolver` stands in for tests and for
 downstream domains' tests.
 """
 
@@ -26,6 +26,7 @@ from domain_state.definition import HookOutcome, OutboxProducer
 from domain_state.errors import GuardFailedError, RefBrokenError, ValidationFailedError
 from domain_state.fields import derived, open_field
 from domain_state.model import Item
+from domain_state.ops import OpContext
 from domain_state.ports import OutboxMessage
 
 CITATION_MIRROR_TOPIC = "citation_mirror"
@@ -94,9 +95,13 @@ _SOURCE_RESULT: TypeAdapter[ResolvedSource | Pending | NotFound] = TypeAdapter(S
 
 @runtime_checkable
 class SourceResolver(Protocol):
-    """Looks a cited Document up in mdrag: its text and content hash, still ingesting, or unknown."""
+    """Looks a cited Document up in mdrag: its text and content hash, still ingesting, or unknown. `ctx` is the
+    request's `OpContext`: the lookup is made as that caller (mdrag#1639, R23), so an adapter derives the
+    credential from `ctx.principal` per call and holds none of its own."""
 
-    async def resolve(self, document_id: str, collection_id: str) -> ResolvedSource | Pending | NotFound: ...
+    async def resolve(
+        self, document_id: str, collection_id: str, ctx: OpContext
+    ) -> ResolvedSource | Pending | NotFound: ...
 
 
 def content_hash_of(text: str) -> str:
@@ -122,7 +127,9 @@ class FakeSourceResolver:
     def resolved(text: str, *, content_hash: str | None = None) -> ResolvedSource:
         return ResolvedSource(text=text, content_hash=content_hash or content_hash_of(text))
 
-    async def resolve(self, document_id: str, collection_id: str) -> ResolvedSource | Pending | NotFound:
+    async def resolve(
+        self, document_id: str, collection_id: str, ctx: OpContext
+    ) -> ResolvedSource | Pending | NotFound:
         return self._docs.get((document_id, collection_id), NotFound())
 
 
@@ -148,7 +155,7 @@ class QuotationInSource:
             return {self.field: kept} if kept != [c.model_dump(mode="json") for c in citations] else None
         if not citations:
             return {"citation_status": "recorded", "pending_warning": None}
-        results = [await self.resolver.resolve(c.document_id, c.collection_id) for c in citations]
+        results = [await self.resolver.resolve(c.document_id, c.collection_id, ctx) for c in citations]
         return self._evaluate(citations, results, completing=False).updates
 
     async def complete(self, ctx: Any, item: Item, result: Any) -> HookOutcome:
@@ -172,7 +179,7 @@ class QuotationInSource:
             if citation.document_id in result:
                 results.append(_as_result(result[citation.document_id]))
             else:
-                results.append(await self.resolver.resolve(citation.document_id, citation.collection_id))
+                results.append(await self.resolver.resolve(citation.document_id, citation.collection_id, ctx))
         return self._evaluate(citations, results, completing=True)
 
     def _evaluate(self, citations: Sequence[Citation], results: Sequence[Any], *, completing: bool) -> HookOutcome:
