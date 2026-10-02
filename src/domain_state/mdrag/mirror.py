@@ -74,8 +74,8 @@ class MirrorLedger(Protocol):
       together, both read the old record, and the loser's side effect survives. In process that is a lock per
       key; across processes it is a row lock (e.g. `SELECT ... FOR UPDATE`) or an advisory lock.
     - `put` is durable before it returns. A ledger lost on restart loses the uid of every live mirror, so a
-      host that restarts needs a store-backed one (follow-up: beside the outbox, in the transaction that
-      acknowledges the entry). `InMemoryMirrorLedger` is a test helper, not for production.
+      host that restarts needs a store-backed one (`StoreMirrorLedger`, beside the outbox). `InMemoryMirrorLedger` is
+      a test helper, not for production.
     """
 
     def exclusive(self, key: str) -> AbstractAsyncContextManager[None]: ...
@@ -121,7 +121,7 @@ DeadLetterSink = Callable[[OutboxEntry, MdragError], Awaitable[None]]
 
 @dataclass
 class InMemoryDeadLetters:
-    """Test helper: lost on restart. Production hosts supply a durable `DeadLetterSink`."""
+    """Test helper: lost on restart. Production hosts use `StoreDeadLetters` or their own durable sink."""
 
     letters: list[DeadLetter] = field(default_factory=list)
 

@@ -98,3 +98,8 @@ class MirrorPrincipalError(MdragError):
     """The principal to mirror as is not a stable principal id (R21): an email, or empty. Nothing is sent."""
 
     permanent = True
+
+
+class UnsupportedLedgerStoreError(MdragError):
+    """`StoreMirrorLedger` or `StoreDeadLetters` was given a store with no durable tables beside its outbox
+    (`InMemoryStore` is lost on restart, which is what the store-backed ledger exists to avoid)."""
