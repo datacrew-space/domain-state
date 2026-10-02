@@ -105,17 +105,51 @@ def _end_fields(record: RunRecord, end: datetime, error_code: str | None) -> dic
     }
 
 
-def register_run_records(at: AggregateType, *, collection: str = "runs") -> None:
+def _extra_create_fields(
+    at: AggregateType, collection: str, args_type: type[BaseModel], base_args: type[BaseModel], verb: str
+) -> tuple[str, ...]:
+    """Validate a subclass-field hook and return the names of the extra fields it adds.
+
+    `args_type` must subclass the library's args model; each field it adds must be a field of the collection's
+    item class; and every required field of the item class must be supplied by the base args, the library's own
+    keys (`queued_at`) or those extras, so a mismatch fails at registration rather than on the first call."""
+    if not issubclass(args_type, base_args):
+        raise TypeError(f"{verb} args {args_type.__name__} must subclass {base_args.__name__}")
+    item_fields = at.item_class(collection).model_fields
+    extras = tuple(n for n in args_type.model_fields if n not in base_args.model_fields)
+    unknown = [n for n in extras if n not in item_fields]
+    if unknown:
+        raise TypeError(f"{verb} args add {unknown}, which {at.item_class(collection).__name__} does not declare")
+    supplied = set(base_args.model_fields) | set(extras) | {"queued_at"}
+    missing = [n for n, f in item_fields.items() if f.is_required() and n not in supplied and n != "id"]
+    if missing:
+        raise TypeError(
+            f"{at.item_class(collection).__name__} requires {missing}, which {verb} cannot supply; "
+            f"pass an args subclass that declares them"
+        )
+    return extras
+
+
+def register_run_records(
+    at: AggregateType, *, collection: str = "runs", enqueue_args: type[EnqueueRunArgs] = EnqueueRunArgs
+) -> None:
     """Add the run-record verbs to `at` for `collection` (which must hold `RunRecord`s): `enqueue_run` (root),
     `start_run`, `finish_run`, `cancel_run` and `rerun_run` (on a run). All are commutative: the lifecycle, not
-    the aggregate version, keeps a run from being finished twice."""
+    the aggregate version, keeps a run from being finished twice.
+
+    A `RunRecord` subclass with extra fields registers with `enqueue_args`, a subclass of `EnqueueRunArgs` that
+    declares them. The verb takes them from the call (so they are the caller's to supply and are validated like
+    any create) and `rerun_run` copies them from the original. Each extra must be a field of the item class, and
+    every required field of the item class must be covered, or registration raises `TypeError`."""
     if not issubclass(at.item_class(collection), RunRecord):
         raise TypeError(f"{collection} does not hold RunRecord items")
+    extras = _extra_create_fields(at, collection, enqueue_args, EnqueueRunArgs, "enqueue_run")
 
-    @at.verb("enqueue_run", args=EnqueueRunArgs, concurrency=Concurrency.commutative)
+    @at.verb("enqueue_run", args=enqueue_args, concurrency=Concurrency.commutative)
     def enqueue_run(draft, args: EnqueueRunArgs) -> None:
         """Record a run as queued. Returns the new record in `changed`."""
-        draft.create(collection, {"kind": args.kind, "steering_ids": args.steering_ids, "queued_at": draft.now})
+        fields = {n: getattr(args, n) for n in ("kind", "steering_ids", *extras)}
+        draft.create(collection, {**fields, "queued_at": draft.now})
 
     @at.verb("start_run", collection=collection, args=StartRunArgs, concurrency=Concurrency.commutative)
     def start_run(draft, args: StartRunArgs) -> None:
@@ -148,6 +182,7 @@ def register_run_records(at: AggregateType, *, collection: str = "runs") -> None
             {
                 "kind": original.kind,
                 "steering_ids": original.steering_ids,
+                **{n: getattr(original, n) for n in extras},
                 "queued_at": draft.now,
                 "rerun_of": original.id,
             },
@@ -224,15 +259,24 @@ class CancelDecisionArgs(BaseModel):
 
 
 def register_decision_requests(
-    at: AggregateType, *, collection: str = "decisions", timeout_roles: Sequence[str] = ()
+    at: AggregateType,
+    *,
+    collection: str = "decisions",
+    timeout_roles: Sequence[str] = (),
+    request_args: type[RequestDecisionArgs] = RequestDecisionArgs,
 ) -> None:
     """Add the decision-request verbs to `at` for `collection` (which must hold `DecisionRequest`s):
     `request_decision` (root), `answer_decision`, `time_out_decision`, `cancel_decision` (on a request), and
     the `truthful_answer` guard, which refuses any answer whose `answered_by`/`actor` do not match the caller,
     on every path including a raw `answer` transition. A timeout is accepted only from a `system` principal or
-    one of `timeout_roles` (for an orchestrator that authenticates with a role rather than as system)."""
+    one of `timeout_roles` (for an orchestrator that authenticates with a role rather than as system).
+
+    A `DecisionRequest` subclass with extra fields registers with `request_args`, a subclass of
+    `RequestDecisionArgs` that declares them; `request_decision` creates the item with them, and the same
+    registration-time checks as `register_run_records(enqueue_args=...)` apply."""
     if not issubclass(at.item_class(collection), DecisionRequest):
         raise TypeError(f"{collection} does not hold DecisionRequest items")
+    _extra_create_fields(at, collection, request_args, RequestDecisionArgs, "request_decision")
     timeout_role_set = frozenset(timeout_roles)
 
     def may_time_out(principal) -> bool:
@@ -241,7 +285,7 @@ def register_decision_requests(
     def answered_by(principal) -> str:
         return "agent" if principal.actor_kind is ActorKind.agent else "operator"
 
-    @at.verb("request_decision", args=RequestDecisionArgs, concurrency=Concurrency.commutative)
+    @at.verb("request_decision", args=request_args, concurrency=Concurrency.commutative)
     def request_decision(draft, args: RequestDecisionArgs) -> None:
         """Open a decision request. The recommendation, if any, must be one of the options when options are given."""
         if args.options and args.recommended_answer is not None and args.recommended_answer not in args.options:
