@@ -14,3 +14,7 @@
 - Optional extra `domain-state[mdrag]` (`domain_state.mdrag`): `MdragClient`, `MdragSourceResolver`,
   `CitationMirrorHandler` with a required `MirrorLedger` and dead-letter sink, `replay_dead_letters`, and named
   errors. The core imports nothing from it.
+- `StoreMirrorLedger(store)` and `StoreDeadLetters(store)` (#13): the mirror's ledger and dead letters in
+  `SqliteStore` / `PostgresStore`, in new `mirror_ledger`, `dead_letters` (and, on SQLite, `mirror_locks`) tables
+  created beside the outbox. `exclusive(key)` is a row lock on Postgres and a lease on SQLite. `dead_letters.letters()`
+  and `.replay(handler)` survive a restart. New `UnsupportedLedgerStoreError`.
