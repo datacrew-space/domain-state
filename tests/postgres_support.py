@@ -56,14 +56,15 @@ def fresh_schema() -> str:
 
 
 @asynccontextmanager
-async def postgres_store(schema: str | None = None) -> AsyncIterator:
-    """A `PostgresStore` in a fresh schema; the schema is dropped and the pool closed afterwards."""
+async def postgres_store(schema: str | None = None, **pool_kwargs) -> AsyncIterator:
+    """A `PostgresStore` in a fresh schema; the schema is dropped and the pool closed afterwards. `pool_kwargs`
+    go to the store (pool size, `server_settings`)."""
     import asyncpg
 
     from domain_state.stores.postgres import PostgresStore
 
     schema = schema or fresh_schema()
-    store = PostgresStore(DSN, schema=schema)
+    store = PostgresStore(DSN, schema=schema, **pool_kwargs)
     try:
         yield store
     finally:

@@ -1,101 +1,17 @@
 """Store-backed `MirrorLedger` and dead-letter sink (#13), on SQLite always and on Postgres when a DSN is set.
 
-A "restart" is a fresh store, ledger and handler over the same database."""
+A "restart" is a fresh store, ledger and handler over the same database (the `database` fixture). Every test that
+runs workers concurrently is bounded by `asyncio.timeout`."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
 
 import pytest
 
-from domain_state.mdrag import (
-    CitationMirrorHandler,
-    MdragClient,
-    MdragCredential,
-    MirrorCaller,
-    MirrorRecord,
-    StoreDeadLetters,
-    StoreMirrorLedger,
-    replay_dead_letters,
-)
-from domain_state.ports import OutboxEntry
-from tests.mdrag.fake_mdrag import APP_CREDENTIAL, READER_TOKEN, FakeMdrag
-from tests.mdrag.test_mirror import KIND, TEXT, citation, entry
-from tests.postgres_support import DSN, POSTGRES, fresh_schema
-
-
-@dataclass
-class Opened:
-    store: object
-    ledger: StoreMirrorLedger
-    dead_letters: StoreDeadLetters
-
-
-class Database:
-    """One database that can be opened again, as a restarted host does."""
-
-    def __init__(self, open_store: Callable[[], object], cleanup: Callable[[], object]) -> None:
-        self._open_store = open_store
-        self.cleanup = cleanup
-        self._opened: list[object] = []
-
-    async def open(self) -> Opened:
-        store = self._open_store()
-        self._opened.append(store)
-        return Opened(store, StoreMirrorLedger(store), StoreDeadLetters(store))
-
-    async def close_all(self) -> None:
-        for store in self._opened:
-            result = store.close()
-            if asyncio.iscoroutine(result):
-                await result
-
-
-@pytest.fixture(params=["sqlite", POSTGRES])
-async def database(request, tmp_path) -> AsyncIterator[Database]:
-    if request.param == "sqlite":
-        from domain_state.stores.sqlite import SqliteStore
-
-        path = str(tmp_path / "ds.db")
-        db = Database(lambda: SqliteStore(path), lambda: None)
-        yield db
-        await db.close_all()
-    else:
-        import asyncpg
-
-        from domain_state.stores.postgres import PostgresStore
-
-        schema = fresh_schema()
-        db = Database(lambda: PostgresStore(DSN, schema=schema), lambda: None)
-        yield db
-        await db.close_all()
-        conn = await asyncpg.connect(DSN)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        finally:
-            await conn.close()
-
-
-def handler_over(
-    fake: FakeMdrag, opened: Opened, client: MdragClient | None = None, *, app_credential=APP_CREDENTIAL
-) -> CitationMirrorHandler:
-    async def caller(_entry: OutboxEntry) -> MirrorCaller:
-        return MirrorCaller(
-            credential=MdragCredential(bearer=READER_TOKEN, app_credential=app_credential), principal_id="p_7f3a"
-        )
-
-    fake.writable.add("col-mirror")
-    return CitationMirrorHandler(
-        client or MdragClient(fake.client()),
-        kind=KIND,
-        collection_id="col-mirror",
-        caller=caller,
-        annotator_version="r1",
-        ledger=opened.ledger,
-        dead_letters=opened.dead_letters,
-    )
+from domain_state.mdrag import MirrorRecord, StoreDeadLetters, StoreMirrorLedger, replay_dead_letters
+from tests.mdrag.durable_support import client_around, handler_over
+from tests.mdrag.test_mirror import TEXT, citation, entry
 
 
 async def test_a_restart_between_the_upsert_and_a_later_withdraw_still_archives(database, fake):
@@ -109,41 +25,39 @@ async def test_a_restart_between_the_upsert_and_a_later_withdraw_still_archives(
     assert fake.live_annotations() == []
 
 
-def slow_ingest_client(fake: FakeMdrag, delay: float = 0.1) -> MdragClient:
-    import httpx
-
-    async def handle(request):
-        if request.url.path == "/api/v1/ingest/annotation":
-            await asyncio.sleep(delay)
-        return await fake._handle(request)
-
-    return MdragClient(httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://mdrag.test"))
-
-
 async def test_a_concurrent_v1_upsert_and_v2_withdraw_end_archived_with_the_ledger_at_v2(database, fake):
     doc = fake.add_document(TEXT)
     c = citation(doc)
-    # two delivery workers: separate stores and handlers over one database, as two processes would be
-    a, b = await database.open(), await database.open()
-    first = handler_over(fake, a, slow_ingest_client(fake))
-    second = handler_over(fake, b, slow_ingest_client(fake))
+    in_mdrag, finish_upsert = asyncio.Event(), asyncio.Event()
 
-    await asyncio.gather(first.handle(entry("upsert", c, version=1)), second.handle(entry("withdraw", c, version=2)))
+    async def hold_the_upsert_in_mdrag(_request) -> None:
+        in_mdrag.set()
+        await finish_upsert.wait()
+
+    # two delivery workers: separate stores and handlers over one database, as two processes would be
+    first = handler_over(fake, await database.open(), client_around(fake, before_ingest=hold_the_upsert_in_mdrag))
+    second = handler_over(fake, await database.open())
+
+    async with asyncio.timeout(10):
+        upsert = asyncio.create_task(first.handle(entry("upsert", c, version=1)))
+        await in_mdrag.wait()  # the upsert holds the key and is mid mdrag call
+        withdraw = asyncio.create_task(second.handle(entry("withdraw", c, version=2)))
+        done, _ = await asyncio.wait({withdraw}, timeout=0.5)
+        assert not done, "the withdraw ran while the upsert held the key"
+        finish_upsert.set()
+        await asyncio.gather(upsert, withdraw)
 
     assert fake.live_annotations() == []
     record = await (await database.open()).ledger.get(entry("upsert", c).key)
     assert record.action == "withdraw" and record.version == 2
 
 
-async def test_a_withdraw_that_wins_the_race_still_drops_the_stale_upsert(database, fake):
+async def test_an_upsert_replayed_after_its_withdraw_was_delivered_is_dropped_as_stale(database, fake):
     doc = fake.add_document(TEXT)
     c = citation(doc)
-    first = handler_over(fake, await database.open(), slow_ingest_client(fake, 0.1))
-    second = handler_over(fake, await database.open())
 
-    withdraw = asyncio.create_task(second.handle(entry("withdraw", c, version=2)))
-    await withdraw
-    await first.handle(entry("upsert", c, version=1))  # replayed late
+    await handler_over(fake, await database.open()).handle(entry("withdraw", c, version=2))
+    await handler_over(fake, await database.open()).handle(entry("upsert", c, version=1))  # replayed late
 
     assert fake.live_annotations() == []
     assert (await (await database.open()).ledger.get(entry("upsert", c).key)).version == 2
@@ -195,17 +109,18 @@ async def test_a_block_that_raises_releases_the_key_and_keeps_no_trace_of_it(dat
         async with opened.ledger.exclusive("k"):
             raise RuntimeError("mdrag call failed")
 
-    async with (await database.open()).ledger.exclusive("k"):  # not stuck
+    async with asyncio.timeout(5), (await database.open()).ledger.exclusive("k"):  # not stuck
         assert await opened.ledger.get("k") is None
 
 
 async def test_records_round_trip_across_a_restart_including_a_withdrawn_never_mirrored_key(database):
     first = (await database.open()).ledger
-    async with first.exclusive("a"):
-        await first.put("a", MirrorRecord("uid-1", "upsert", 3))
-    async with first.exclusive("b"):
-        await first.put("b", MirrorRecord(None, "withdraw", 4))
-    await first.put("a", MirrorRecord("uid-1", "withdraw", 5))
+    async with first.exclusive("a") as held:
+        await held.put(MirrorRecord("uid-1", "upsert", 3))
+    async with first.exclusive("b") as held:
+        await held.put(MirrorRecord(None, "withdraw", 4))
+    async with first.exclusive("a") as held:
+        await held.put(MirrorRecord("uid-1", "withdraw", 5))
 
     again = (await database.open()).ledger
     assert await again.get("a") == MirrorRecord("uid-1", "withdraw", 5)
