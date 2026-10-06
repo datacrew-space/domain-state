@@ -29,9 +29,10 @@
 ### Migration (existing outbox tables, #26)
 
 Automatic and additive: `outbox` gains a nullable `last_error` column and an `outbox_dead` table is created. Postgres
-does it in `ensure_schema` on first use (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, a brief lock on `outbox`);
-SQLite on open. No rows change. A row already at or past the cap (10 attempts) is parked by the first relay, so
-check `dead_outbox()` after upgrading. A host that ran its own DDL must add `outbox.last_error TEXT`.
+does it in `ensure_schema` on first use (an `ALTER TABLE ... ADD COLUMN` run only while the column is missing, so
+the brief ACCESS EXCLUSIVE lock on `outbox` is taken once, by the first process to open after the upgrade); SQLite
+on open, re-checked under the write lock so two processes can migrate one file. No rows change. A row already at or
+past the cap (10 attempts) is parked by the first relay, so check `dead_outbox()` after upgrading. A host that ran its own DDL must add `outbox.last_error TEXT`.
 
 ### Added
 
