@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from domain_state.errors import VersionConflictError
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
+from domain_state.stores import sqlite as sqlite_module
 from domain_state.stores.sqlite import SqliteStore
 from examples import estimate_domain
 from tests.conftest import OWNER, FakeClock, ctx
@@ -105,3 +108,41 @@ async def test_an_outbox_table_from_before_dead_letters_is_migrated_in_place(tmp
     await store.record_outbox_failures({"e1": "boom"})
     assert await store.park_exhausted_outbox(datetime(2026, 9, 28, tzinfo=UTC), 3) == ["e1"]
     assert [d.last_error for d in await store.dead_outbox()] == ["boom"]
+
+
+def test_two_processes_migrating_one_old_file_both_open(tmp_path):
+    """Two processes opening a pre-dead-letter file at once: both may see `last_error` missing, and the second
+    `ALTER TABLE ... ADD COLUMN` would fail with "duplicate column name" and take its process down."""
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.execute("PRAGMA journal_mode=WAL")
+    old.execute(
+        "CREATE TABLE outbox (id TEXT PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,"
+        " version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,"
+        " attempts INTEGER NOT NULL DEFAULT 0, claimed_until TEXT)"
+    )
+    old.commit()
+    old.close()
+    # The other process has run the schema script (a no-op for the old `outbox`) and is about to add the column.
+    other = sqlite3.connect(path, isolation_level=None)
+    other.executescript(sqlite_module._SCHEMA)
+    other.execute("BEGIN IMMEDIATE")
+
+    errors: list[BaseException] = []
+
+    def open_store() -> None:
+        try:
+            SqliteStore(path).close()
+        except BaseException as exc:  # noqa: BLE001 - the test reports it
+            errors.append(exc)
+
+    racer = threading.Thread(target=open_store)
+    racer.start()
+    time.sleep(0.5)  # the racer has read the old columns and is waiting for the write lock
+    other.execute("ALTER TABLE outbox ADD COLUMN last_error TEXT")
+    other.execute("COMMIT")
+    racer.join(timeout=30)
+    other.close()
+    assert errors == []
+    columns = {row[1] for row in sqlite3.connect(path).execute("PRAGMA table_info(outbox)")}
+    assert "last_error" in columns

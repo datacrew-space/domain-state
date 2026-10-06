@@ -67,10 +67,26 @@ class SqliteStore:
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
-        if "last_error" not in {row[1] for row in self._conn.execute("PRAGMA table_info(outbox)")}:
-            self._conn.execute(_OUTBOX_LAST_ERROR_MIGRATION)
+        if not self._has_last_error():
+            self._migrate_last_error()
         self._before_commit: list[Callable[[], Awaitable[object]]] = []
         self._in_hook = False
+
+    def _has_last_error(self) -> bool:
+        return "last_error" in {row[1] for row in self._conn.execute("PRAGMA table_info(outbox)")}
+
+    def _migrate_last_error(self) -> None:
+        """Re-checked under the write lock: another process opening the same old file may have added the column
+        since the check, and a second `ADD COLUMN` would fail with "duplicate column name"."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._has_last_error():
+                conn.execute(_OUTBOX_LAST_ERROR_MIGRATION)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
 
     def close(self) -> None:
         with self._lock:
