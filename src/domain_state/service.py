@@ -705,9 +705,17 @@ class DomainService:
         if at.outline_extras_fn is None:
             return Outline(**base)
         extras = at.outline_extras_fn(stored.state)
+        if not isinstance(extras, dict):
+            raise OutlineExtrasError(f"outline extras of {at.name} must return a dict, got {type(extras).__name__}")
         owned = sorted(base.keys() & extras.keys())
         if owned:
             raise OutlineExtrasError(f"outline extras of {at.name} may not set library fields {owned}")
+        undeclared = sorted(extras.keys() - at.outline_model.model_fields.keys())
+        if undeclared:
+            raise OutlineExtrasError(
+                f"outline extras of {at.name} returned fields {undeclared} that {at.outline_model.__name__} "
+                "does not declare"
+            )
         return at.outline_model(**base, **extras)
 
     async def history(

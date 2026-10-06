@@ -28,8 +28,9 @@ if TYPE_CHECKING:
 
 
 class OutlineExtrasError(ValueError):
-    """An `outline_extras` registration or result is unusable: the model is not an `Outline` subclass, the type
-    already has extras, or the hook returned a field the library's own outline already owns."""
+    """An `outline_extras` registration or result is unusable: the model is not an `Outline` subclass, redeclares a
+    library field, or the type already has extras; or the hook returned a non-dict, a field the library's own outline
+    already owns, or a field the model does not declare."""
 
 
 class NoArgs(BaseModel):
@@ -336,6 +337,14 @@ class AggregateType:
             raise OutlineExtrasError(f"{self.name}: outline model {model!r} must be a subclass of Outline")
         if self.outline_extras_fn is not None:
             raise OutlineExtrasError(f"outline extras already registered on {self.name}")
+        retyped = sorted(
+            name
+            for name, base in Outline.model_fields.items()
+            if (field := model.model_fields[name]).annotation != base.annotation
+            or field.is_required() != base.is_required()
+        )
+        if retyped:
+            raise OutlineExtrasError(f"{self.name}: outline model {model.__name__} redeclares library fields {retyped}")
 
         def register(extras: Callable[[dict[str, Any]], dict[str, Any]]) -> Callable[[dict[str, Any]], dict[str, Any]]:
             self.outline_model = model

@@ -119,3 +119,39 @@ async def test_extras_may_not_override_a_library_field():
     board = (await service.create("board", {"title": "Plan"}, ctx())).aggregate_id
     with pytest.raises(OutlineExtrasError, match="version"):
         await service.outline("board", board, OWNER)
+
+
+async def _outline_with(extras_fn, model: type[Outline] = BoardOutline):
+    domain = Domain("d", roles=["owner"])
+    boards = domain.aggregate(Board, name="board", path="boards")
+    boards.outline_extras(model)(extras_fn)
+    service = DomainService(domain, InMemoryStore(), AllowAllAuthorizer())
+    board = (await service.create("board", {"title": "Plan"}, ctx())).aggregate_id
+    return await service.outline("board", board, OWNER)
+
+
+async def test_extras_may_not_return_a_field_the_model_does_not_declare():
+    """A misspelt key would otherwise be dropped by the model and the declared default served in its place."""
+
+    class Defaulted(Outline):
+        brief: str = ""
+
+    with pytest.raises(OutlineExtrasError, match="breif"):
+        await _outline_with(lambda state: {"breif": state["title"]}, Defaulted)
+
+
+async def test_extras_must_return_a_dict():
+    with pytest.raises(OutlineExtrasError, match="dict"):
+        await _outline_with(lambda state: None)
+
+
+def test_the_model_may_not_redeclare_a_library_field():
+    """The library owns `version` and the fold; a subclass that retypes one changes the outline contract."""
+
+    class Retyped(Outline):
+        version: str  # type: ignore[assignment]
+
+    domain = Domain("d", roles=["owner"])
+    boards = domain.aggregate(Board, name="board", path="boards")
+    with pytest.raises(OutlineExtrasError, match="version"):
+        boards.outline_extras(Retyped)
