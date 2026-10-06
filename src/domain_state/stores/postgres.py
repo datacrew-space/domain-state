@@ -46,7 +46,15 @@ CREATE TABLE IF NOT EXISTS outbox (
     version BIGINT NOT NULL, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0, claimed_until TIMESTAMPTZ
 );
-ALTER TABLE outbox ADD COLUMN IF NOT EXISTS last_error TEXT;
+-- Checked first: ALTER TABLE takes ACCESS EXCLUSIVE on outbox even with IF NOT EXISTS, and this runs on every open.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = 'outbox'::regclass AND attname = 'last_error' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE outbox ADD COLUMN last_error TEXT;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
 CREATE TABLE IF NOT EXISTS outbox_dead (
     id TEXT COLLATE "C" PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,

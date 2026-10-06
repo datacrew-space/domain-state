@@ -171,3 +171,25 @@ async def test_a_parking_relay_and_a_claiming_relay_never_both_take_a_row():
         claimed, parked = await asyncio.gather(two.claim_outbox(later, limit=30), one.park_exhausted_outbox(later, 1))
         assert {e.id for e in claimed}.isdisjoint(parked)
         assert len(claimed) + len(parked) == 30
+
+
+async def test_opening_an_already_migrated_store_does_not_lock_the_outbox():
+    """`ensure_schema` runs on every process start. Once `last_error` exists it must not take the ACCESS EXCLUSIVE
+    lock an `ALTER TABLE` takes even with IF NOT EXISTS: waiting for it would queue every outbox read and write
+    behind any open transaction that touched the table."""
+    schema = fresh_schema()
+    async with postgres_store(schema) as first:
+        await first.open()
+        reader = await asyncpg.connect(DSN, server_settings={"search_path": f'"{schema}"'})
+        try:
+            tx = reader.transaction()
+            await tx.start()
+            await reader.fetch("SELECT id FROM outbox")  # holds ACCESS SHARE on outbox until the transaction ends
+            second = PostgresStore(DSN, schema=schema, server_settings={"lock_timeout": "2s"})
+            try:
+                await asyncio.wait_for(second.open(), timeout=10)
+            finally:
+                await second.close()
+                await tx.rollback()
+        finally:
+            await reader.close()
