@@ -10,8 +10,9 @@ import os
 import time
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ActorKind(StrEnum):
@@ -40,6 +41,19 @@ class Principal(BaseModel):
     ai_assisted: bool = False
     agent_run_id: str | None = None
     on_behalf_of: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _acting_for_itself_is_direct(cls, data: Any) -> Any:
+        """`on_behalf_of` equal to `actor_id` is a direct write: store None, so frames, idempotency fingerprints
+        and create keys have one representation whichever way the host fills it."""
+        if (
+            isinstance(data, dict)
+            and data.get("on_behalf_of") is not None
+            and data["on_behalf_of"] == data.get("actor_id")
+        ):
+            return {**data, "on_behalf_of": None}
+        return data
 
     def ref(self) -> ActorRef:
         return ActorRef(

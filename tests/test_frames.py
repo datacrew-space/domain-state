@@ -199,3 +199,17 @@ async def test_a_direct_write_serializes_exactly_as_before_on_behalf_of_existed(
     assert "on_behalf_of" not in frame.model_dump_json()
     delegated = frame.actor.model_copy(update={"on_behalf_of": "u-owner"})
     assert delegated.model_dump(mode="json")["on_behalf_of"] == "u-owner"
+
+
+def test_a_principal_acting_for_itself_is_a_direct_write():
+    """A host that fills `on_behalf_of` with the actor's own id means a direct write; storing None keeps one
+    representation, so the frame, the fingerprint and the create key do not depend on the host's choice."""
+    p = Principal(actor_id="u-owner", actor_kind=ActorKind.human, role="owner", on_behalf_of="u-owner")
+    assert p.on_behalf_of is None and p.ref().on_behalf_of is None
+
+
+async def test_a_direct_write_replays_whether_or_not_the_host_names_the_actor_as_its_own_principal(estimates, estimate):
+    first = await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(OWNER, op_id="op-1"))
+    itself = Principal.model_validate({**OWNER.model_dump(), "on_behalf_of": OWNER.actor_id})
+    again = await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(itself, op_id="op-1"))
+    assert again.version == first.version
