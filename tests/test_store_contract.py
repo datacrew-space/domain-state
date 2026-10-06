@@ -283,6 +283,17 @@ async def test_replaying_a_dead_entry_makes_it_claimable_with_a_fresh_attempt_co
     assert [(e.id, e.attempts, e.last_error) for e in claimed] == [("e1", 1, None)]
 
 
+async def test_replaying_a_dead_entry_twice_puts_it_back_once(store):
+    await _store_with_entries(store, "e1")
+    await store.claim_outbox(NOW, lease=timedelta(minutes=1))
+    await store.park_exhausted_outbox(NOW + timedelta(minutes=2), 1)
+    first, second = await asyncio.gather(store.replay_dead_outbox(["e1"]), store.replay_dead_outbox(["e1"]))
+    assert sorted([first, second]) == [[], ["e1"]]
+    assert await store.replay_dead_outbox(["e1"]) == []
+    assert [e.id for e in await store.claim_outbox(NOW + timedelta(minutes=2))] == ["e1"]
+    assert await store.dead_outbox() == []
+
+
 async def test_a_done_entry_is_not_dead(store):
     await _store_with_entries(store, "e1")
     await store.claim_outbox(NOW, lease=timedelta(minutes=1))
