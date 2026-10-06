@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from domain_state.errors import VersionConflictError
-from domain_state.ports import AllowAllAuthorizer, OutboxStore
+from domain_state.ports import AllowAllAuthorizer, IncompleteOutboxStoreError, OutboxStore
 from domain_state.service import DomainService
 from domain_state.stores.memory import InMemoryStore
 from domain_state.stores.sqlite import SqliteStore
@@ -251,3 +251,63 @@ async def test_a_huge_exception_message_is_truncated_before_it_is_stored(store, 
     await service.relay_outbox()
     [dead] = await service.dead_outbox()
     assert len(dead.last_error) <= 2_000
+
+
+class PreDeadLetterStore:
+    """A custom store written against the 0.0.x `OutboxStore`: it claims and marks done, but has none of the
+    dead-letter methods. It used to stop matching `OutboxStore` silently, and the service then published frames
+    straight to the sink with no outbox and no mirror."""
+
+    def __init__(self) -> None:
+        self._inner = InMemoryStore()
+
+    def __getattr__(self, name: str):
+        if name in {"record_outbox_failures", "park_exhausted_outbox", "dead_outbox", "replay_dead_outbox"}:
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    async def claim_outbox(self, now, **kwargs):
+        return await self._inner.claim_outbox(now, **kwargs)
+
+    async def mark_outbox_done(self, entry_ids):
+        await self._inner.mark_outbox_done(entry_ids)
+
+
+def test_a_store_with_part_of_the_outbox_protocol_is_refused_naming_what_is_missing(clock):
+    with pytest.raises(IncompleteOutboxStoreError) as caught:
+        _service(PreDeadLetterStore(), clock, event_sink=FlakySink(failures=0))
+    for name in ("record_outbox_failures", "park_exhausted_outbox", "dead_outbox", "replay_dead_outbox"):
+        assert name in str(caught.value)
+    assert caught.value.missing == [
+        "dead_outbox",
+        "park_exhausted_outbox",
+        "record_outbox_failures",
+        "replay_dead_outbox",
+    ]
+    assert "claim_outbox" not in caught.value.missing
+
+
+class NoOutboxStore:
+    """A store with no outbox at all is still allowed: the service falls back to publishing frames directly."""
+
+    def __init__(self) -> None:
+        self._inner = InMemoryStore()
+
+    async def load(self, aggregate_id):
+        return await self._inner.load(aggregate_id)
+
+    async def commit(self, commit):
+        await self._inner.commit(commit)
+
+    async def read_frames(self, aggregate_id, since_version):
+        return await self._inner.read_frames(aggregate_id, since_version)
+
+    async def get_op_record(self, key, op_id, now):
+        return await self._inner.get_op_record(key, op_id, now)
+
+
+async def test_a_store_with_no_outbox_methods_still_falls_back_to_direct_publishing(clock):
+    sink = FlakySink(failures=0)
+    service = _service(NoOutboxStore(), clock, event_sink=sink)
+    await service.create("estimate", {"title": "K"}, ctx())
+    assert sink.batches == [["aggregate_created"]]

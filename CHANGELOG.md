@@ -25,6 +25,10 @@
 - `OutboxStore` has four new methods (`record_outbox_failures`, `park_exhausted_outbox`, `dead_outbox`,
   `replay_dead_outbox`) and `claim_outbox` a `max_attempts` keyword; `OutboxEntry` has `last_error`. A custom
   `OutboxStore` must add them. `InMemoryStore`, `SqliteStore` and `PostgresStore` already do.
+- A store that implements some `OutboxStore` methods but not all now makes `DomainService(...)` raise
+  `IncompleteOutboxStoreError` (a `TypeError`; `.missing` lists the methods). Before, such a store silently stopped
+  matching `OutboxStore` and the service published frames directly, with no outbox, retry or mirror. A store with
+  no outbox methods at all still gets the direct-publish fallback.
 
 ### Migration (existing outbox tables, #26)
 

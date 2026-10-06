@@ -79,6 +79,7 @@ from domain_state.ports import (
     SystemClock,
     TurnLock,
     UlidFactory,
+    outbox_store_of,
 )
 from domain_state.refs import RefResolver
 from domain_state.turns import InMemoryTurnLock, Turn
@@ -137,7 +138,7 @@ class DomainService:
         self.ref_resolver = ref_resolver
         self.outbox_lease = outbox_lease
         self.outbox_max_attempts = outbox_max_attempts
-        self._outbox_store: OutboxStore | None = store if isinstance(store, OutboxStore) else None
+        self._outbox_store: OutboxStore | None = outbox_store_of(store)  # partial: IncompleteOutboxStoreError
 
     # --- loading and checks --------------------------------------------------------------------
 

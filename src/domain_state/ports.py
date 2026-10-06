@@ -166,6 +166,42 @@ class OutboxStore(Protocol):
         ...
 
 
+OUTBOX_STORE_METHODS: tuple[str, ...] = (
+    "claim_outbox",
+    "mark_outbox_done",
+    "record_outbox_failures",
+    "park_exhausted_outbox",
+    "dead_outbox",
+    "replay_dead_outbox",
+)
+"""Every method of `OutboxStore`. A store with none of them has no outbox; one with some but not all is a bug."""
+
+
+class IncompleteOutboxStoreError(TypeError):
+    """A store implements part of `OutboxStore` but not all of it, typically one written before a method was
+    added. Raised when the service is built, because such a store would otherwise stop matching `OutboxStore`
+    and the service would silently publish frames with no outbox (no retry, no mirror)."""
+
+    def __init__(self, store: object, missing: list[str]) -> None:
+        self.missing = missing
+        super().__init__(
+            f"{type(store).__name__} implements part of OutboxStore but is missing: {', '.join(missing)}. "
+            "Implement them (see domain_state.ports.OutboxStore), or remove the outbox methods to run without one."
+        )
+
+
+def outbox_store_of(store: object) -> OutboxStore | None:
+    """`store` as an `OutboxStore`, or None when it has no outbox methods at all. Raises
+    `IncompleteOutboxStoreError` when it has some of them but not all."""
+    present = [name for name in OUTBOX_STORE_METHODS if callable(getattr(store, name, None))]
+    if not present:
+        return None
+    missing = sorted(set(OUTBOX_STORE_METHODS) - set(present))
+    if missing:
+        raise IncompleteOutboxStoreError(store, missing)
+    return store  # type: ignore[return-value]
+
+
 class OutboxHandler(Protocol):
     """Delivers one outbox entry. Raising leaves the entry in the outbox for a later relay."""
 
