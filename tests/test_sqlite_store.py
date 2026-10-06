@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from datetime import UTC, datetime
 
 import pytest
 
@@ -81,3 +82,26 @@ async def test_estimate_example_runs_end_to_end_on_sqlite(db_path):
     read = await reopened.get("estimate", aid, OWNER)
     assert read.aggregate["total"] == 34.0
     assert read.version == 3
+
+
+async def test_an_outbox_table_from_before_dead_letters_is_migrated_in_place(tmp_path):
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.execute(
+        "CREATE TABLE outbox (id TEXT PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,"
+        " version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,"
+        " attempts INTEGER NOT NULL DEFAULT 0, claimed_until TEXT)"
+    )
+    old.execute(
+        "INSERT INTO outbox VALUES ('e1', 't', 'k', 'a1', 1, '{}', '2026-09-26T00:00:00.000000+00:00', 2, NULL)"
+    )
+    old.commit()
+    old.close()
+
+    store = SqliteStore(path)
+    SqliteStore(path).close()  # reopening an already-migrated file is a no-op
+    [entry] = await store.claim_outbox(datetime(2026, 9, 27, tzinfo=UTC))
+    assert (entry.id, entry.attempts, entry.last_error) == ("e1", 3, None)
+    await store.record_outbox_failures({"e1": "boom"})
+    assert await store.park_exhausted_outbox(datetime(2026, 9, 28, tzinfo=UTC), 3) == ["e1"]
+    assert [d.last_error for d in await store.dead_outbox()] == ["boom"]

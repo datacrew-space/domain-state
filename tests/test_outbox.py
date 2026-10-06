@@ -3,6 +3,7 @@ so a failing consumer never fails the domain write and a relay replays what was 
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -53,6 +54,7 @@ async def test_a_failing_sink_does_not_fail_the_write_and_the_relay_delivers_lat
     assert (await service.get("estimate", result.aggregate_id, OWNER)).version == 1
     assert sink.batches == []
 
+    clock.advance(minutes=6)  # the commit-time attempt holds the row for its lease
     report = await service.relay_outbox()
     assert len(report.delivered) == 1 and report.failed == {}
     assert sink.batches == [["aggregate_created"]]
@@ -71,6 +73,7 @@ async def test_a_relay_failure_is_retried_after_the_lease(store, clock):
     sink = FlakySink(failures=2)
     service = _service(store, clock, event_sink=sink)
     await service.create("estimate", {"title": "K"}, ctx())
+    clock.advance(minutes=6)
     report = await service.relay_outbox(lease=timedelta(minutes=1))
     assert report.delivered == [] and len(report.failed) == 1
     assert (await service.relay_outbox()).failed == {}  # still leased: nothing claimed
@@ -103,3 +106,108 @@ async def test_no_outbox_entry_without_a_consumer(store, clock):
 
 def test_the_store_is_an_outbox_store(store):
     assert isinstance(store, OutboxStore)
+
+
+# --- claim-before-deliver, attempt cap, dead letters (#26) ---------------------------------------------------
+
+
+class GatedSink:
+    """Blocks inside `publish` until released, to hold a delivery in flight."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.batches: list[list[str]] = []
+
+    async def publish(self, frames) -> None:
+        self.entered.set()
+        await self.release.wait()
+        self.batches.append([f.type for f in frames])
+
+
+async def test_the_relay_does_not_deliver_a_row_whose_commit_time_delivery_is_in_flight(store, clock):
+    sink = GatedSink()
+    service = _service(store, clock, event_sink=sink)
+    writer = asyncio.create_task(service.create("estimate", {"title": "K"}, ctx()))
+    await sink.entered.wait()
+    report = await service.relay_outbox()  # lands mid-delivery, as a 5s relay tick routinely does
+    assert report.delivered == [] and report.failed == {}
+    sink.release.set()
+    await writer
+    assert sink.batches == [["aggregate_created"]]  # one delivery for the one claim
+    clock.advance(minutes=10)
+    assert (await service.relay_outbox()).delivered == []
+
+
+async def test_two_relays_racing_for_one_row_deliver_it_once(store, clock):
+    sink = FlakySink(failures=1)
+    service = _service(store, clock, event_sink=sink)
+    await service.create("estimate", {"title": "K"}, ctx())  # delivery failed: the row is waiting
+    clock.advance(minutes=6)
+    first, second = await asyncio.gather(service.relay_outbox(), service.relay_outbox())
+    assert sorted(len(r.delivered) for r in (first, second)) == [0, 1]
+    assert sink.batches == [["aggregate_created"]]
+
+
+async def test_a_crash_mid_delivery_leaves_the_row_claimable_after_the_lease(store, clock):
+    class Crash(BaseException):
+        """Stands in for a killed worker: not an Exception, so nothing catches it."""
+
+    class CrashingSink:
+        def __init__(self) -> None:
+            self.crash = True
+            self.batches: list[list[str]] = []
+
+        async def publish(self, frames) -> None:
+            if self.crash:
+                raise Crash
+            self.batches.append([f.type for f in frames])
+
+    sink = CrashingSink()
+    service = _service(store, clock, event_sink=sink)
+    with pytest.raises(Crash):
+        await service.create("estimate", {"title": "K"}, ctx())
+    sink.crash = False
+    assert (await service.relay_outbox()).delivered == []  # lease still held: the dead worker may be alive
+    clock.advance(minutes=6)
+    assert len((await service.relay_outbox()).delivered) == 1
+    assert sink.batches == [["aggregate_created"]]
+
+
+async def test_a_poison_entry_is_parked_at_the_cap_and_reported_not_dropped(store, clock):
+    sink = FlakySink(failures=10**6)
+    service = _service(store, clock, event_sink=sink, outbox_max_attempts=3)
+    await service.create("estimate", {"title": "K"}, ctx())  # attempt 1, inline
+    for _ in range(2):  # attempts 2 and 3, by the relay
+        clock.advance(minutes=6)
+        report = await service.relay_outbox()
+        assert len(report.failed) == 1 and report.dead == []
+    assert await service.dead_outbox() == []
+    clock.advance(minutes=6)
+    report = await service.relay_outbox()
+    assert report.delivered == [] and report.failed == {} and len(report.dead) == 1
+    [dead] = await service.dead_outbox()
+    assert (dead.id, dead.attempts) == (report.dead[0], 3)
+    assert dead.last_error == "frames: ConnectionError: broker down"
+    clock.advance(minutes=60)
+    assert (await service.relay_outbox()).dead == []  # parked once, and never retried on its own
+
+
+async def test_a_dead_entry_is_replayed_by_hand_and_delivered(store, clock):
+    sink = FlakySink(failures=1)
+    service = _service(store, clock, event_sink=sink, outbox_max_attempts=1)
+    await service.create("estimate", {"title": "K"}, ctx())
+    clock.advance(minutes=6)
+    [dead_id] = (await service.relay_outbox()).dead
+    assert await service.replay_dead_outbox([dead_id]) == [dead_id]
+    assert await service.dead_outbox() == []
+    report = await service.relay_outbox()
+    assert report.delivered == [dead_id] and sink.batches == [["aggregate_created"]]
+
+
+async def test_the_relay_cap_can_be_set_per_call(store, clock):
+    sink = FlakySink(failures=10**6)
+    service = _service(store, clock, event_sink=sink)
+    await service.create("estimate", {"title": "K"}, ctx())
+    clock.advance(minutes=6)
+    assert len((await service.relay_outbox(max_attempts=1)).dead) == 1

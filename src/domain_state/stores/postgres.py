@@ -23,7 +23,7 @@ import asyncpg
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import FRAME_LIST, Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import Commit, DeadOutboxEntry, OpRecord, OutboxEntry, StoredAggregate
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
@@ -46,7 +46,14 @@ CREATE TABLE IF NOT EXISTS outbox (
     version BIGINT NOT NULL, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0, claimed_until TIMESTAMPTZ
 );
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS last_error TEXT;
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
+CREATE TABLE IF NOT EXISTS outbox_dead (
+    id TEXT COLLATE "C" PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
+    version BIGINT NOT NULL, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL,
+    attempts INTEGER NOT NULL, last_error TEXT, dead_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_dead_by_time ON outbox_dead (dead_at, id);
 """
 
 _SCHEMA_LOCK = 0x646F6D7374  # pg_advisory_xact_lock key serialising concurrent ensure_schema calls
@@ -183,23 +190,30 @@ class PostgresStore:
     # --- OutboxStore port -------------------------------------------------------------------------
 
     async def claim_outbox(
-        self, now: datetime, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)
+        self,
+        now: datetime,
+        *,
+        limit: int = 100,
+        lease: timedelta = timedelta(minutes=5),
+        max_attempts: int | None = None,
     ) -> list[OutboxEntry]:
         pool = await self.open()
         until = now + lease
         rows = await pool.fetch(
             """
             WITH ready AS (
-                SELECT id FROM outbox WHERE claimed_until IS NULL OR claimed_until <= $1
+                SELECT id FROM outbox
+                WHERE (claimed_until IS NULL OR claimed_until <= $1) AND ($4::int IS NULL OR attempts < $4)
                 ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED
             )
             UPDATE outbox o SET claimed_until = $3, attempts = o.attempts + 1 FROM ready WHERE o.id = ready.id
             RETURNING o.id, o.topic, o.key, o.aggregate_id, o.version, o.payload, o.created_at, o.attempts,
-                      o.claimed_until
+                      o.claimed_until, o.last_error
             """,
             now,
             limit,
             until,
+            max_attempts,
         )
         entries = [
             OutboxEntry(
@@ -212,6 +226,7 @@ class PostgresStore:
                 created_at=row["created_at"],
                 attempts=row["attempts"],
                 claimed_until=row["claimed_until"],
+                last_error=row["last_error"],
             )
             for row in rows
         ]
@@ -221,6 +236,74 @@ class PostgresStore:
     async def mark_outbox_done(self, entry_ids: list[str]) -> None:
         pool = await self.open()
         await pool.execute("DELETE FROM outbox WHERE id = ANY($1::text[])", list(entry_ids))
+
+    async def record_outbox_failures(self, errors: dict[str, str]) -> None:
+        pool = await self.open()
+        await pool.execute(
+            "UPDATE outbox o SET last_error = f.error FROM unnest($1::text[], $2::text[]) AS f(id, error) "
+            "WHERE o.id = f.id",
+            list(errors),
+            list(errors.values()),
+        )
+
+    async def park_exhausted_outbox(self, now: datetime, max_attempts: int) -> list[str]:
+        """One statement: the `DELETE` takes the row lock a claim would, so a row is claimed or parked, not both."""
+        pool = await self.open()
+        rows = await pool.fetch(
+            """
+            WITH moved AS (
+                DELETE FROM outbox WHERE attempts >= $2 AND (claimed_until IS NULL OR claimed_until <= $1)
+                RETURNING id, topic, key, aggregate_id, version, payload, created_at, attempts, last_error
+            )
+            INSERT INTO outbox_dead (id, topic, key, aggregate_id, version, payload, created_at, attempts,
+                                     last_error, dead_at)
+            SELECT id, topic, key, aggregate_id, version, payload, created_at, attempts, last_error, $1 FROM moved
+            RETURNING id, created_at
+            """,
+            now,
+            max_attempts,
+        )
+        return [row["id"] for row in sorted(rows, key=lambda r: (r["created_at"], r["id"]))]
+
+    async def dead_outbox(self, *, limit: int = 100) -> list[DeadOutboxEntry]:
+        pool = await self.open()
+        rows = await pool.fetch(
+            "SELECT id, topic, key, aggregate_id, version, payload, created_at, attempts, last_error, dead_at "
+            "FROM outbox_dead ORDER BY dead_at, id LIMIT $1",
+            limit,
+        )
+        return [
+            DeadOutboxEntry(
+                id=row["id"],
+                topic=row["topic"],
+                key=row["key"],
+                aggregate_id=row["aggregate_id"],
+                version=row["version"],
+                payload=json.loads(row["payload"]),
+                created_at=row["created_at"],
+                attempts=row["attempts"],
+                last_error=row["last_error"],
+                dead_at=row["dead_at"],
+            )
+            for row in rows
+        ]
+
+    async def replay_dead_outbox(self, entry_ids: list[str]) -> list[str]:
+        pool = await self.open()
+        rows = await pool.fetch(
+            """
+            WITH moved AS (
+                DELETE FROM outbox_dead WHERE id = ANY($1::text[])
+                RETURNING id, topic, key, aggregate_id, version, payload, created_at
+            )
+            INSERT INTO outbox (id, topic, key, aggregate_id, version, payload, created_at, attempts, claimed_until,
+                                last_error)
+            SELECT id, topic, key, aggregate_id, version, payload, created_at, 0, NULL, NULL FROM moved
+            RETURNING id
+            """,
+            list(entry_ids),
+        )
+        return sorted(row["id"] for row in rows)
 
     # --- retention --------------------------------------------------------------------------------
 

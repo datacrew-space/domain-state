@@ -156,7 +156,7 @@ Codes are a closed registry: `validation_failed`, `field_not_writable`, `version
 
 **R31. Drift.** The `gaps` view flags citations whose Document `content_hash` has changed.
 
-**R32. Mirror.** Each citation MAY be mirrored into mdrag as an Annotation, keyed `(aggregate_id, item_id, citation_id)`, so `query_rag` finds domain objects from sources. `citation_id` is derived from what the citation claims (`document_id`, `polarity`, whitespace-normalised `quotation`), never from its position, so replays upsert and nothing depends on order. A citation that was mirrored and is later removed or edited is withdrawn under its old key. The mirror is a projection driven by an outbox; failure never fails the domain write, and a repair job replays the outbox. The key scheme is a wire contract: changing it orphans existing Annotations. (v0.3)
+**R32. Mirror.** Each citation MAY be mirrored into mdrag as an Annotation, keyed `(aggregate_id, item_id, citation_id)`, so `query_rag` finds domain objects from sources. `citation_id` is derived from what the citation claims (`document_id`, `polarity`, whitespace-normalised `quotation`), never from its position, so replays upsert and nothing depends on order. A citation that was mirrored and is later removed or edited is withdrawn under its old key. The mirror is a projection driven by an outbox; failure never fails the domain write, and a repair job replays the outbox. Outbox delivery is at least once and consumers dedupe on `entry.key`. Every deliverer, the commit-time attempt and the repair job alike, claims a row (a lease, taken atomically) before delivering it, so one claim is one deliverer, and a row whose deliverer crashed is claimable again when the lease ends. A row that reaches its attempt cap moves to dead letters, where it stays visible and can be replayed; it is never dropped. The key scheme is a wire contract: changing it orphans existing Annotations. (v0.3)
 
 ## 9. Agent surface
 
@@ -168,7 +168,7 @@ Codes are a closed registry: `validation_failed`, `field_not_writable`, `version
 
 ## 10. Storage
 
-**R36.** Storage is unspecified beyond: a transactional store where the state write, op-log write and outbox write commit atomically (R18, R32). Items MAY be stored as JSON inside the aggregate row or in item tables. The API shape is the same either way.
+**R36.** Storage is unspecified beyond: a transactional store where the state write, op-log write and outbox write commit atomically (R18, R32), and where an outbox claim is atomic (R32). Items MAY be stored as JSON inside the aggregate row or in item tables. The API shape is the same either way.
 
 **R37. File- or git-backed stores (v0.2).** A file-backed adapter conforms only if it provides: a per-aggregate mutex; write-temp-then-rename for every file; the version counter and op log persisted in the same commit as the content; and, if git is the history, one commit per accepted version with the actor in the commit trailer. Markdown or JSON files on disk are a valid system of record under these rules, and a rendered export is a valid projection.
 

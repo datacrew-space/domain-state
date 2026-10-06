@@ -134,6 +134,7 @@ async def test_an_mdrag_outage_never_fails_the_write_and_the_relay_mirrors_later
     assert fake.annotations == {}
 
     fake.offline_for = ()
+    clock.advance(minutes=6)  # the deferred row is leased from its commit-time attempt
     report = await service.relay_outbox()
     assert report.failed == {} and len(fake.live_annotations()) == 1
     await service.relay_outbox()

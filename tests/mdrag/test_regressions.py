@@ -21,6 +21,7 @@ async def test_a_stale_upsert_replayed_after_a_withdraw_does_not_bring_the_citat
     item_id, created = await _finding(service, hunt, a, b)  # both upserts deferred
     fake.offline_for = ()
     await service.update_item("hunt", hunt, "findings", item_id, {"citations": [b]}, ctx(base_version=created.version))
+    clock.advance(minutes=6)  # the deferred rows are leased from their commit-time attempt
     await service.relay_outbox()  # replays the stale upsert of a
     assert quotes(fake) == ["24 hours"]
 

@@ -52,7 +52,9 @@ class OpRecord(BaseModel):
 class OutboxEntry(BaseModel):
     """One message to deliver after the commit that wrote it (R32). `topic` picks the handler ("frames" for
     event publishing, "citation_mirror" for the mdrag mirror); `key` is the consumer's idempotency key, since
-    delivery is at-least-once. `attempts` and `claimed_until` are maintained by the store's claim."""
+    delivery is at-least-once. `attempts`, `claimed_until` and `last_error` are maintained by the store: a
+    claim stamps the first two, `record_outbox_failures` the last. The service writes a row that it will
+    deliver inline already claimed (`attempts=1`, `claimed_until=now + lease`), so the relay cannot race it."""
 
     id: str
     topic: str
@@ -63,6 +65,14 @@ class OutboxEntry(BaseModel):
     created_at: datetime
     attempts: int = 0
     claimed_until: datetime | None = None
+    last_error: str | None = None
+
+
+class DeadOutboxEntry(OutboxEntry):
+    """An entry parked after `max_attempts` failed or abandoned deliveries (R32). It stays in the store, with
+    its payload and `last_error`, until `replay_dead_outbox` hands it back; nothing deletes it."""
+
+    dead_at: datetime
 
 
 class Commit(BaseModel):
@@ -112,18 +122,47 @@ class OutboxStore(Protocol):
     so an adapter without an outbox still satisfies `Store`; the service then falls back to calling its
     EventSink directly after commit and cannot mirror citations.
 
-    Delivery is at-least-once: an entry is claimed for `lease`, and one not marked done by then is
-    claimable again."""
+    Delivery is at-least-once, and every deliverer (the service's commit-time delivery and `relay_outbox`)
+    claims a row before it delivers it: a claim is atomic, so one claim is one deliverer. A claim holds for
+    `lease`; a row not marked done by then (a crashed worker) is claimable again. A row whose attempts reach
+    the cap is moved to dead letters, never deleted."""
 
     async def claim_outbox(
-        self, now: datetime, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)
+        self,
+        now: datetime,
+        *,
+        limit: int = 100,
+        lease: timedelta = timedelta(minutes=5),
+        max_attempts: int | None = None,
     ) -> list[OutboxEntry]:
         """Up to `limit` undelivered entries whose claim is absent or expired, oldest first. Each returned
-        entry is stamped `claimed_until = now + lease` and `attempts += 1` in the store."""
+        entry is stamped `claimed_until = now + lease` and `attempts += 1` in the store. With `max_attempts`,
+        entries that already have that many attempts are not claimed. Two concurrent claims never return the
+        same entry."""
         ...
 
     async def mark_outbox_done(self, entry_ids: list[str]) -> None:
         """Remove delivered entries. Unknown ids are ignored."""
+        ...
+
+    async def record_outbox_failures(self, errors: dict[str, str]) -> None:
+        """Set `last_error` on each live entry named. The claim is kept, so the entry waits out its lease.
+        Unknown ids are ignored."""
+        ...
+
+    async def park_exhausted_outbox(self, now: datetime, max_attempts: int) -> list[str]:
+        """Move every entry with `attempts >= max_attempts` and no live claim (absent or expired at `now`) to
+        dead letters, stamped `dead_at = now`, atomically with leaving the outbox. A live claim is left alone
+        because its deliverer may still succeed. Returns the parked ids."""
+        ...
+
+    async def dead_outbox(self, *, limit: int = 100) -> list[DeadOutboxEntry]:
+        """Dead letters, oldest `dead_at` first."""
+        ...
+
+    async def replay_dead_outbox(self, entry_ids: list[str]) -> list[str]:
+        """Move the named dead letters back to the outbox with `attempts = 0`, no claim and no `last_error`,
+        so the next relay delivers them. Returns the ids replayed; unknown ids are ignored."""
         ...
 
 
@@ -147,10 +186,12 @@ class OutboxMessage(BaseModel):
 
 
 class OutboxReport(BaseModel):
-    """What one `DomainService.relay_outbox` pass did: delivered entry ids, and failures by entry id."""
+    """What one `DomainService.relay_outbox` pass did: delivered entry ids, failures by entry id, and the ids
+    parked in dead letters because they reached the attempt cap."""
 
     delivered: list[str]
     failed: dict[str, str]
+    dead: list[str] = Field(default_factory=list)
 
 
 class EventSinkHandler:

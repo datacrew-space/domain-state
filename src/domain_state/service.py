@@ -63,6 +63,7 @@ from domain_state.ports import (
     Authorizer,
     Clock,
     Commit,
+    DeadOutboxEntry,
     EventSink,
     EventSinkHandler,
     IdFactory,
@@ -82,6 +83,8 @@ from domain_state.refs import RefResolver
 from domain_state.turns import InMemoryTurnLock, Turn
 
 DEFAULT_TURN_TTL = timedelta(minutes=5)
+DEFAULT_OUTBOX_LEASE = timedelta(minutes=5)
+DEFAULT_OUTBOX_MAX_ATTEMPTS = 10
 from domain_state.types import Concurrency, Principal
 
 _OPS = TypeAdapter(list[Op])
@@ -114,6 +117,8 @@ class DomainService:
         turn_lock: TurnLock | None = None,
         turn_ttl: timedelta = DEFAULT_TURN_TTL,
         ref_resolver: RefResolver | None = None,
+        outbox_lease: timedelta = DEFAULT_OUTBOX_LEASE,
+        outbox_max_attempts: int = DEFAULT_OUTBOX_MAX_ATTEMPTS,
     ) -> None:
         self.domain = domain
         self.store = store
@@ -129,6 +134,8 @@ class DomainService:
         self.turn_lock: TurnLock = turn_lock if turn_lock is not None else InMemoryTurnLock()
         self.turn_ttl = turn_ttl
         self.ref_resolver = ref_resolver
+        self.outbox_lease = outbox_lease
+        self.outbox_max_attempts = outbox_max_attempts
         self._outbox_store: OutboxStore | None = store if isinstance(store, OutboxStore) else None
 
     # --- loading and checks --------------------------------------------------------------------
@@ -211,6 +218,8 @@ class DomainService:
         """Write state, frames, op record and outbox entries in one store commit, then try to deliver the
         entries. Returns delivery warnings; a delivery failure never fails the write (R32)."""
         entries = self._outbox_entries(work) if self._outbox_store is not None else []
+        # The inline delivery below is the first attempt, so each row is written already claimed for it: a
+        # relay tick landing now sees a live lease and leaves the row alone (R32).
         await self.store.commit(
             Commit(
                 aggregate_id=work.aggregate_id,
@@ -228,8 +237,7 @@ class DomainService:
             if self.event_sink is not None:
                 await self.event_sink.publish(list(work.frames))
             return []
-        delivered, failed = await self._deliver(entries)
-        await self._outbox_store.mark_outbox_done(delivered)
+        _, failed = await self._deliver(entries, self._outbox_store)
         return [f"outbox delivery deferred ({detail}); relay_outbox will retry it." for detail in failed.values()]
 
     def _outbox_entries(self, work: _Working) -> list[OutboxEntry]:
@@ -251,12 +259,16 @@ class DomainService:
                 version=work.new_version,
                 payload=m.payload,
                 created_at=now,
+                attempts=1,
+                claimed_until=now + self.outbox_lease,
             )
             for m in messages
             if m.topic in self.outbox_handlers
         ]
 
-    async def _deliver(self, entries: Sequence[OutboxEntry]) -> tuple[list[str], dict[str, str]]:
+    async def _deliver(self, entries: Sequence[OutboxEntry], outbox: OutboxStore) -> tuple[list[str], dict[str, str]]:
+        """Deliver entries this caller holds a claim on. Delivered ones are marked done; a failed one keeps its
+        claim, so it waits out the lease, with `last_error` recorded for dead-letter reports."""
         delivered: list[str] = []
         failed: dict[str, str] = {}
         for entry in entries:
@@ -272,17 +284,40 @@ class DomainService:
                 failed[entry.id] = f"{entry.topic}: {type(exc).__name__}: {exc}"
             else:
                 delivered.append(entry.id)
+        await outbox.mark_outbox_done(delivered)
+        await outbox.record_outbox_failures(failed)
         return delivered, failed
 
-    async def relay_outbox(self, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)) -> OutboxReport:
-        """The repair job (R32): claim undelivered outbox entries, deliver them, mark the delivered ones done.
-        A failed entry stays claimed until `lease` runs out, then a later relay retries it."""
+    async def relay_outbox(
+        self, *, limit: int = 100, lease: timedelta | None = None, max_attempts: int | None = None
+    ) -> OutboxReport:
+        """The repair job (R32): park entries that used up their attempts, claim the rest that are due, deliver
+        them, mark the delivered ones done. A failed entry stays claimed until `lease` runs out, then a later
+        relay retries it; one with `max_attempts` attempts behind it is moved to dead letters
+        (`dead_outbox`, `replay_dead_outbox`) instead. `lease` and `max_attempts` default to the service's."""
         if self._outbox_store is None:
             raise TypeError(f"{type(self.store).__name__} does not implement OutboxStore")
-        entries = await self._outbox_store.claim_outbox(self.clock.now(), limit=limit, lease=lease)
-        delivered, failed = await self._deliver(entries)
-        await self._outbox_store.mark_outbox_done(delivered)
-        return OutboxReport(delivered=delivered, failed=failed)
+        now = self.clock.now()
+        cap = max_attempts if max_attempts is not None else self.outbox_max_attempts
+        dead = await self._outbox_store.park_exhausted_outbox(now, cap)
+        entries = await self._outbox_store.claim_outbox(
+            now, limit=limit, lease=lease if lease is not None else self.outbox_lease, max_attempts=cap
+        )
+        delivered, failed = await self._deliver(entries, self._outbox_store)
+        return OutboxReport(delivered=delivered, failed=failed, dead=dead)
+
+    async def dead_outbox(self, *, limit: int = 100) -> list[DeadOutboxEntry]:
+        """Outbox entries parked at the attempt cap, with their last error. A readiness check can alert on a
+        non-empty list."""
+        if self._outbox_store is None:
+            raise TypeError(f"{type(self.store).__name__} does not implement OutboxStore")
+        return await self._outbox_store.dead_outbox(limit=limit)
+
+    async def replay_dead_outbox(self, entry_ids: list[str]) -> list[str]:
+        """Hand dead entries back to the outbox with a fresh attempt count; the next relay delivers them."""
+        if self._outbox_store is None:
+            raise TypeError(f"{type(self.store).__name__} does not implement OutboxStore")
+        return await self._outbox_store.replay_dead_outbox(entry_ids)
 
     # --- mutations -----------------------------------------------------------------------------
 

@@ -5,6 +5,7 @@ Written against the `store` fixture only; the fixture below runs every test agai
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from datetime import UTC, datetime, timedelta
 
@@ -223,3 +224,68 @@ async def test_read_frames_answers_none_below_the_compaction_floor(store):
     assert await store.read_frames("a1", 0) is None
     assert [f.version for f in await store.read_frames("a1", 1)] == [2]
     assert [f.version for f in await store.history("a1")] == [2]
+
+
+# --- claim exclusivity, attempt cap, dead letters (#26) ------------------------------------------------
+
+
+async def _store_with_entries(store, *ids: str) -> None:
+    commit = _commit(None, 1)
+    commit.outbox = [_entry(i, n) for n, i in enumerate(ids)]
+    await store.commit(commit)
+
+
+async def test_two_concurrent_claims_of_one_row_deliver_it_once(store):
+    await _store_with_entries(store, "e1")
+    first, second = await asyncio.gather(store.claim_outbox(NOW), store.claim_outbox(NOW))
+    assert sorted(len(b) for b in (first, second)) == [0, 1]
+
+
+async def test_an_entry_committed_already_claimed_is_invisible_to_claim_until_its_lease_ends(store):
+    commit = _commit(None, 1)
+    entry = _entry("e1")
+    entry.attempts, entry.claimed_until = 1, NOW + timedelta(minutes=5)
+    commit.outbox = [entry]
+    await store.commit(commit)
+    assert await store.claim_outbox(NOW + timedelta(minutes=1)) == []
+    again = await store.claim_outbox(NOW + timedelta(minutes=6))
+    assert [(e.id, e.attempts) for e in again] == [("e1", 2)]
+
+
+async def test_claim_skips_entries_at_the_attempt_cap(store):
+    await _store_with_entries(store, "e1")
+    assert len(await store.claim_outbox(NOW, lease=timedelta(minutes=1), max_attempts=1)) == 1
+    assert await store.claim_outbox(NOW + timedelta(minutes=2), max_attempts=1) == []
+
+
+async def test_exhausted_entries_move_to_dead_letters_with_their_last_error(store):
+    await _store_with_entries(store, "e1", "e2")
+    await store.claim_outbox(NOW, lease=timedelta(minutes=1), limit=1)  # e1: attempts 1
+    await store.record_outbox_failures({"e1": "ConnectionError: broker down", "gone": "ignored"})
+    assert await store.park_exhausted_outbox(NOW, 1) == []  # e1 is still leased: it may be in flight
+    assert await store.park_exhausted_outbox(NOW + timedelta(minutes=2), 1) == ["e1"]
+    dead = await store.dead_outbox()
+    assert [(d.id, d.key, d.payload, d.attempts, d.last_error) for d in dead] == [
+        ("e1", "k-e1", {"n": "e1"}, 1, "ConnectionError: broker down")
+    ]
+    assert dead[0].dead_at == NOW + timedelta(minutes=2)
+    assert [e.id for e in await store.claim_outbox(NOW + timedelta(minutes=2))] == ["e2"]  # e1 is not claimable
+    assert await store.park_exhausted_outbox(NOW + timedelta(minutes=2), 1) == []
+
+
+async def test_replaying_a_dead_entry_makes_it_claimable_with_a_fresh_attempt_count(store):
+    await _store_with_entries(store, "e1")
+    await store.claim_outbox(NOW, lease=timedelta(minutes=1))
+    await store.park_exhausted_outbox(NOW + timedelta(minutes=2), 1)
+    assert await store.replay_dead_outbox(["e1", "nope"]) == ["e1"]
+    assert await store.dead_outbox() == []
+    claimed = await store.claim_outbox(NOW + timedelta(minutes=2))
+    assert [(e.id, e.attempts, e.last_error) for e in claimed] == [("e1", 1, None)]
+
+
+async def test_a_done_entry_is_not_dead(store):
+    await _store_with_entries(store, "e1")
+    await store.claim_outbox(NOW, lease=timedelta(minutes=1))
+    await store.mark_outbox_done(["e1"])
+    assert await store.park_exhausted_outbox(NOW + timedelta(minutes=2), 1) == []
+    assert await store.dead_outbox() == []

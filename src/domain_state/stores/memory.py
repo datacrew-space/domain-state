@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import Commit, DeadOutboxEntry, OpRecord, OutboxEntry, StoredAggregate
 
 
 class InMemoryStore:
@@ -24,6 +24,7 @@ class InMemoryStore:
         self._floor: dict[str, int] = {}
         self._op_records: dict[tuple[str, str], OpRecord] = {}
         self._outbox: dict[str, OutboxEntry] = {}
+        self._dead: dict[str, DeadOutboxEntry] = {}
         self._before_commit: list[Callable[[], Awaitable[object]]] = []
         self._in_hook = False
 
@@ -81,10 +82,20 @@ class InMemoryStore:
         return [f for f in frames if item_id is None or f.item_id == item_id]
 
     async def claim_outbox(
-        self, now: datetime, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)
+        self,
+        now: datetime,
+        *,
+        limit: int = 100,
+        lease: timedelta = timedelta(minutes=5),
+        max_attempts: int | None = None,
     ) -> list[OutboxEntry]:
         async with self._lock:
-            ready = [e for e in self._outbox.values() if e.claimed_until is None or e.claimed_until <= now]
+            ready = [
+                e
+                for e in self._outbox.values()
+                if (e.claimed_until is None or e.claimed_until <= now)
+                and (max_attempts is None or e.attempts < max_attempts)
+            ]
             ready.sort(key=lambda e: (e.created_at, e.id))
             claimed = []
             for entry in ready[:limit]:
@@ -97,6 +108,43 @@ class InMemoryStore:
         async with self._lock:
             for entry_id in entry_ids:
                 self._outbox.pop(entry_id, None)
+
+    async def record_outbox_failures(self, errors: dict[str, str]) -> None:
+        async with self._lock:
+            for entry_id, error in errors.items():
+                if (entry := self._outbox.get(entry_id)) is not None:
+                    entry.last_error = error
+
+    async def park_exhausted_outbox(self, now: datetime, max_attempts: int) -> list[str]:
+        async with self._lock:
+            exhausted = sorted(
+                (
+                    e
+                    for e in self._outbox.values()
+                    if e.attempts >= max_attempts and (e.claimed_until is None or e.claimed_until <= now)
+                ),
+                key=lambda e: (e.created_at, e.id),
+            )
+            for entry in exhausted:
+                del self._outbox[entry.id]
+                self._dead[entry.id] = DeadOutboxEntry(**entry.model_dump(), dead_at=now)
+            return [e.id for e in exhausted]
+
+    async def dead_outbox(self, *, limit: int = 100) -> list[DeadOutboxEntry]:
+        async with self._lock:
+            dead = sorted(self._dead.values(), key=lambda e: (e.dead_at, e.id))
+            return [e.model_copy(deep=True) for e in dead[:limit]]
+
+    async def replay_dead_outbox(self, entry_ids: list[str]) -> list[str]:
+        async with self._lock:
+            replayed = []
+            for entry_id in entry_ids:
+                if (dead := self._dead.pop(entry_id, None)) is not None:
+                    fields = dead.model_dump(exclude={"dead_at"})
+                    fields.update(attempts=0, claimed_until=None, last_error=None)
+                    self._outbox[entry_id] = OutboxEntry(**fields)
+                    replayed.append(entry_id)
+            return replayed
 
     # --- test hooks -------------------------------------------------------------------------------
 

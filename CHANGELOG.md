@@ -9,6 +9,28 @@
   passes it for you. A custom `SourceResolver` must accept the third argument; `FakeSourceResolver` already does.
   `DomainService.complete_pending` passes the `ctx` it was given, which may carry a system principal.
 
+### Fixed
+
+- Outbox: commit-time delivery now claims its rows (written with `attempts=1`, `claimed_until = now + lease`), so a
+  `relay_outbox` tick no longer delivers the same row at the same time (#26, part of v0.1.0, #24). The cost: a
+  delivery that failed inline is retried after the lease (`outbox_lease`, default 5 minutes), not by the next tick.
+- Outbox: an attempt cap. `DomainService(outbox_max_attempts=10)` and `relay_outbox(max_attempts=)` move a row that
+  used up its attempts to dead letters instead of retrying it forever. `DomainService.dead_outbox()` lists them with
+  their `last_error`, `replay_dead_outbox(ids)` hands them back, and `OutboxReport.dead` names those parked by a pass.
+
+### Breaking (outbox, #26)
+
+- `OutboxStore` has four new methods (`record_outbox_failures`, `park_exhausted_outbox`, `dead_outbox`,
+  `replay_dead_outbox`) and `claim_outbox` a `max_attempts` keyword; `OutboxEntry` has `last_error`. A custom
+  `OutboxStore` must add them. `InMemoryStore`, `SqliteStore` and `PostgresStore` already do.
+
+### Migration (existing outbox tables, #26)
+
+Automatic and additive: `outbox` gains a nullable `last_error` column and an `outbox_dead` table is created. Postgres
+does it in `ensure_schema` on first use (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, a brief lock on `outbox`);
+SQLite on open. No rows change. A row already at or past the cap (10 attempts) is parked by the first relay, so
+check `dead_outbox()` after upgrading. A host that ran its own DDL must add `outbox.last_error TEXT`.
+
 ### Added
 
 - `register_run_records(..., enqueue_args=)` and `register_decision_requests(..., request_args=)`: a subclass of

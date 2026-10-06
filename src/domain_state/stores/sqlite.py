@@ -21,7 +21,7 @@ from typing import TypeVar
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import FRAME_LIST, Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import Commit, DeadOutboxEntry, OpRecord, OutboxEntry, StoredAggregate
 
 T = TypeVar("T")
 
@@ -40,10 +40,19 @@ CREATE TABLE IF NOT EXISTS op_records (
 CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
     version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0, claimed_until TEXT
+    attempts INTEGER NOT NULL DEFAULT 0, claimed_until TEXT, last_error TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
+CREATE TABLE IF NOT EXISTS outbox_dead (
+    id TEXT PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
+    version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL, last_error TEXT, dead_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_dead_by_time ON outbox_dead (dead_at, id);
 """
+
+_OUTBOX_LAST_ERROR_MIGRATION = "ALTER TABLE outbox ADD COLUMN last_error TEXT"
+"""For an `outbox` table created before dead letters existed; `CREATE TABLE IF NOT EXISTS` leaves it as it was."""
 
 
 def _ts(value: datetime) -> str:
@@ -58,6 +67,8 @@ class SqliteStore:
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        if "last_error" not in {row[1] for row in self._conn.execute("PRAGMA table_info(outbox)")}:
+            self._conn.execute(_OUTBOX_LAST_ERROR_MIGRATION)
         self._before_commit: list[Callable[[], Awaitable[object]]] = []
         self._in_hook = False
 
@@ -91,12 +102,29 @@ class SqliteStore:
     # --- OutboxStore port -------------------------------------------------------------------------
 
     async def claim_outbox(
-        self, now: datetime, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)
+        self,
+        now: datetime,
+        *,
+        limit: int = 100,
+        lease: timedelta = timedelta(minutes=5),
+        max_attempts: int | None = None,
     ) -> list[OutboxEntry]:
-        return await self._run(self._claim_outbox, now, limit, lease)
+        return await self._run(self._claim_outbox, now, limit, lease, max_attempts)
 
     async def mark_outbox_done(self, entry_ids: list[str]) -> None:
         await self._run(self._mark_outbox_done, list(entry_ids))
+
+    async def record_outbox_failures(self, errors: dict[str, str]) -> None:
+        await self._run(self._record_outbox_failures, dict(errors))
+
+    async def park_exhausted_outbox(self, now: datetime, max_attempts: int) -> list[str]:
+        return await self._run(self._park_exhausted_outbox, now, max_attempts)
+
+    async def dead_outbox(self, *, limit: int = 100) -> list[DeadOutboxEntry]:
+        return await self._run(self._dead_outbox, limit)
+
+    async def replay_dead_outbox(self, entry_ids: list[str]) -> list[str]:
+        return await self._run(self._replay_dead_outbox, list(entry_ids))
 
     # --- extensions ------------------------------------------------------------------------------
 
@@ -202,14 +230,15 @@ class SqliteStore:
             raise
         conn.execute("COMMIT")
 
-    def _claim_outbox(self, now: datetime, limit: int, lease: timedelta) -> list[OutboxEntry]:
+    def _claim_outbox(self, now: datetime, limit: int, lease: timedelta, max_attempts: int | None) -> list[OutboxEntry]:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
             rows = conn.execute(
-                "SELECT id, topic, key, aggregate_id, version, payload, created_at, attempts FROM outbox "
-                "WHERE claimed_until IS NULL OR claimed_until <= ? ORDER BY created_at, id LIMIT ?",
-                (_ts(now), limit),
+                "SELECT id, topic, key, aggregate_id, version, payload, created_at, attempts, last_error FROM outbox "
+                "WHERE (claimed_until IS NULL OR claimed_until <= ?) AND (? IS NULL OR attempts < ?) "
+                "ORDER BY created_at, id LIMIT ?",
+                (_ts(now), max_attempts, max_attempts, limit),
             ).fetchall()
             until = now + lease
             conn.executemany(
@@ -231,12 +260,90 @@ class SqliteStore:
                 created_at=datetime.fromisoformat(row[6]),
                 attempts=row[7] + 1,
                 claimed_until=until,
+                last_error=row[8],
             )
             for row in rows
         ]
 
     def _mark_outbox_done(self, entry_ids: list[str]) -> None:
         self._conn.executemany("DELETE FROM outbox WHERE id = ?", [(i,) for i in entry_ids])
+
+    def _record_outbox_failures(self, errors: dict[str, str]) -> None:
+        self._conn.executemany(
+            "UPDATE outbox SET last_error = ? WHERE id = ?", [(error, entry_id) for entry_id, error in errors.items()]
+        )
+
+    def _in_transaction(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = fn(conn)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return result
+
+    def _park_exhausted_outbox(self, now: datetime, max_attempts: int) -> list[str]:
+        def park(conn: sqlite3.Connection) -> list[str]:
+            ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM outbox WHERE attempts >= ? AND (claimed_until IS NULL OR claimed_until <= ?) "
+                    "ORDER BY created_at, id",
+                    (max_attempts, _ts(now)),
+                )
+            ]
+            for entry_id in ids:
+                conn.execute(
+                    "INSERT INTO outbox_dead (id, topic, key, aggregate_id, version, payload, created_at, attempts, "
+                    "last_error, dead_at) SELECT id, topic, key, aggregate_id, version, payload, created_at, "
+                    "attempts, last_error, ? FROM outbox WHERE id = ?",
+                    (_ts(now), entry_id),
+                )
+                conn.execute("DELETE FROM outbox WHERE id = ?", (entry_id,))
+            return ids
+
+        return self._in_transaction(park)
+
+    def _dead_outbox(self, limit: int) -> list[DeadOutboxEntry]:
+        rows = self._conn.execute(
+            "SELECT id, topic, key, aggregate_id, version, payload, created_at, attempts, last_error, dead_at "
+            "FROM outbox_dead ORDER BY dead_at, id LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            DeadOutboxEntry(
+                id=row[0],
+                topic=row[1],
+                key=row[2],
+                aggregate_id=row[3],
+                version=row[4],
+                payload=json.loads(row[5]),
+                created_at=datetime.fromisoformat(row[6]),
+                attempts=row[7],
+                last_error=row[8],
+                dead_at=datetime.fromisoformat(row[9]),
+            )
+            for row in rows
+        ]
+
+    def _replay_dead_outbox(self, entry_ids: list[str]) -> list[str]:
+        def replay(conn: sqlite3.Connection) -> list[str]:
+            replayed = []
+            for entry_id in entry_ids:
+                cursor = conn.execute(
+                    "INSERT INTO outbox (id, topic, key, aggregate_id, version, payload, created_at, attempts, "
+                    "claimed_until, last_error) SELECT id, topic, key, aggregate_id, version, payload, created_at, "
+                    "0, NULL, NULL FROM outbox_dead WHERE id = ?",
+                    (entry_id,),
+                )
+                if cursor.rowcount:
+                    conn.execute("DELETE FROM outbox_dead WHERE id = ?", (entry_id,))
+                    replayed.append(entry_id)
+            return replayed
+
+        return self._in_transaction(replay)
 
     def _get_op_record(self, key: str, op_id: str, now: datetime) -> OpRecord | None:
         row = self._conn.execute(

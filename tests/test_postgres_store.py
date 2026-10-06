@@ -11,6 +11,8 @@ from datetime import timedelta
 
 import pytest
 
+asyncpg = pytest.importorskip("asyncpg")
+
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
@@ -133,3 +135,39 @@ async def test_estimate_example_runs_end_to_end_on_postgres():
         read = await service.get("estimate", aid, OWNER)
         assert read.aggregate["total"] == 34.0
         assert read.version == 3
+
+
+async def test_an_outbox_table_from_before_dead_letters_is_migrated_in_place():
+    schema = fresh_schema()
+    conn = await asyncpg.connect(DSN)
+    try:
+        await conn.execute(f'CREATE SCHEMA "{schema}"')
+        await conn.execute(
+            f'CREATE TABLE "{schema}".outbox (id TEXT COLLATE "C" PRIMARY KEY, topic TEXT NOT NULL, key TEXT NOT NULL,'
+            " aggregate_id TEXT NOT NULL, version BIGINT NOT NULL, payload JSONB NOT NULL,"
+            " created_at TIMESTAMPTZ NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, claimed_until TIMESTAMPTZ)"
+        )
+        await conn.execute(
+            f"INSERT INTO \"{schema}\".outbox VALUES ('e1', 't', 'k', 'a1', 1, '{{}}', '2026-09-26', 2, NULL)"
+        )
+    finally:
+        await conn.close()
+    async with postgres_store(schema) as store:
+        [entry] = await store.claim_outbox(NOW + timedelta(days=1))
+        assert (entry.id, entry.attempts, entry.last_error) == ("e1", 3, None)
+        await store.record_outbox_failures({"e1": "boom"})
+        assert await store.park_exhausted_outbox(NOW + timedelta(days=2), 3) == ["e1"]
+        assert [d.last_error for d in await store.dead_outbox()] == ["boom"]
+
+
+async def test_a_parking_relay_and_a_claiming_relay_never_both_take_a_row():
+    schema = fresh_schema()
+    async with postgres_store(schema) as one, postgres_store(schema) as two:
+        commit = _commit(None, 1)
+        commit.outbox = [_entry(f"e{i:02d}", i) for i in range(30)]
+        await one.commit(commit)
+        await one.claim_outbox(NOW, limit=30, lease=timedelta(minutes=1))  # all at attempts 1, then lease ends
+        later = NOW + timedelta(minutes=2)
+        claimed, parked = await asyncio.gather(two.claim_outbox(later, limit=30), one.park_exhausted_outbox(later, 1))
+        assert {e.id for e in claimed}.isdisjoint(parked)
+        assert len(claimed) + len(parked) == 30
