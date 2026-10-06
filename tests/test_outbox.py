@@ -211,3 +211,43 @@ async def test_the_relay_cap_can_be_set_per_call(store, clock):
     await service.create("estimate", {"title": "K"}, ctx())
     clock.advance(minutes=6)
     assert len((await service.relay_outbox(max_attempts=1)).dead) == 1
+
+
+class LeakySink:
+    """A consumer whose exception text carries credentials, as an HTTP client's often does (URL userinfo, a
+    query-string token, an echoed Authorization header)."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+    async def publish(self, frames) -> None:
+        raise ConnectionError(self.message)
+
+
+SECRETS = ("hunter2", "qs-secret-123", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl", "sk-live-abcdef", "pw-xyz")
+
+
+async def test_a_failure_never_stores_or_returns_a_credential_from_the_exception(store, clock):
+    message = (
+        "POST https://svc:hunter2@mdrag.example/ingest?collection=c&access_token=qs-secret-123 failed; "
+        "headers={'Authorization': 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl', "
+        "'x-api-key': 'sk-live-abcdef'} password=pw-xyz"
+    )
+    service = _service(store, clock, event_sink=LeakySink(message), outbox_max_attempts=1)
+    result = await service.create("estimate", {"title": "K"}, ctx())
+    clock.advance(minutes=6)
+    report = await service.relay_outbox()
+    [dead] = await service.dead_outbox()
+    for text in (*result.warnings, *report.failed.values(), dead.last_error):
+        assert not any(secret in text for secret in SECRETS), text
+    assert dead.last_error.startswith("frames: ConnectionError: POST https://")  # still says what failed
+    assert "mdrag.example/ingest" in dead.last_error
+
+
+async def test_a_huge_exception_message_is_truncated_before_it_is_stored(store, clock):
+    service = _service(store, clock, event_sink=LeakySink("x" * 100_000), outbox_max_attempts=1)
+    await service.create("estimate", {"title": "K"}, ctx())
+    clock.advance(minutes=6)
+    await service.relay_outbox()
+    [dead] = await service.dead_outbox()
+    assert len(dead.last_error) <= 2_000

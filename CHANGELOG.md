@@ -17,6 +17,8 @@
 - Outbox: an attempt cap. `DomainService(outbox_max_attempts=10)` and `relay_outbox(max_attempts=)` move a row that
   used up its attempts to dead letters instead of retrying it forever. `DomainService.dead_outbox()` lists them with
   their `last_error`, `replay_dead_outbox(ids)` hands them back, and `OutboxReport.dead` names those parked by a pass.
+- Outbox failure text (`last_error`, `OutboxReport.failed`, the write's warnings) is redacted of credential-shaped
+  values (URL userinfo, bearer tokens, JWTs, secret-named parameters) and cut to 1000 characters.
 
 ### Breaking (outbox, #26)
 

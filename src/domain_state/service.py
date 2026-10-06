@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
+from domain_state._redact import redact
 from domain_state.definition import AggregateType, Domain
 from domain_state.errors import (
     DomainError,
@@ -281,7 +282,7 @@ class DomainService:
             # R32: a consumer failure must not fail the domain write. It is not swallowed: the entry stays in
             # the outbox (not marked done), the caller gets a warning, and relay_outbox replays it.
             except Exception as exc:  # noqa: BLE001
-                failed[entry.id] = f"{entry.topic}: {type(exc).__name__}: {exc}"
+                failed[entry.id] = redact(f"{entry.topic}: {type(exc).__name__}: {exc}")  # stored and returned
             else:
                 delivered.append(entry.id)
         await outbox.mark_outbox_done(delivered)
