@@ -170,7 +170,7 @@ async def test_a_frame_stored_before_on_behalf_of_existed_still_reads_and_falls_
     await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(AGENT))
     frame = (await estimates.history("estimate", estimate, OWNER))[-1]
     legacy = frame.model_dump(mode="json")
-    del legacy["actor"]["on_behalf_of"]
+    assert "on_behalf_of" not in legacy["actor"]  # a direct write already serializes as a legacy frame
     parsed = FRAME_LIST.validate_python([legacy])[0]
     assert parsed.actor.on_behalf_of is None
     assert parsed.actor.principal_id == "agent-emma"
@@ -188,3 +188,14 @@ async def test_a_delegated_write_does_not_replay_a_direct_write_with_the_same_op
         await estimates.create_item(
             "estimate", estimate, "line_items", {"title": "T"}, ctx(DELEGATED, op_id="op-shared")
         )
+
+
+async def test_a_direct_write_serializes_exactly_as_before_on_behalf_of_existed(estimates, estimate):
+    """A reader on an older wheel (ActorRef is extra="forbid") and a rollback must still parse direct writes, so
+    a frame with no `on_behalf_of` carries no key for it at all."""
+    await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(OWNER))
+    frame = (await estimates.history("estimate", estimate, OWNER))[-1]
+    assert "on_behalf_of" not in frame.model_dump(mode="json")["actor"]
+    assert "on_behalf_of" not in frame.model_dump_json()
+    delegated = frame.actor.model_copy(update={"on_behalf_of": "u-owner"})
+    assert delegated.model_dump(mode="json")["on_behalf_of"] == "u-owner"

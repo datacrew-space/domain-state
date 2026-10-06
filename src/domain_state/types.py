@@ -60,9 +60,11 @@ class ActorRef(BaseModel):
     actor_kind: ActorKind
     role: str
     agent_run_id: str | None = None
-    on_behalf_of: str | None = Field(default=None, min_length=1)
+    on_behalf_of: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
     """The user a delegated agent acted for. None on a direct write and on frames stored before this field
-    existed; read `principal_id` rather than testing this for None."""
+    existed; read `principal_id` rather than testing this for None. Left out of the serialized frame when None,
+    so a direct write's frame is byte-identical to one written before the field existed: older readers
+    (`extra="forbid"`) and a rollback still parse it."""
 
     @property
     def principal_id(self) -> str:
