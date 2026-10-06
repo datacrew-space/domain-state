@@ -311,3 +311,20 @@ async def test_a_store_with_no_outbox_methods_still_falls_back_to_direct_publish
     service = _service(NoOutboxStore(), clock, event_sink=sink)
     await service.create("estimate", {"title": "K"}, ctx())
     assert sink.batches == [["aggregate_created"]]
+
+
+class CountingStore(InMemoryStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_writes: list[dict[str, str]] = []
+
+    async def record_outbox_failures(self, errors):
+        self.failure_writes.append(dict(errors))
+        await super().record_outbox_failures(errors)
+
+
+async def test_a_clean_delivery_records_no_failures(clock):
+    store = CountingStore()
+    service = _service(store, clock, event_sink=FlakySink(failures=0))
+    await service.create("estimate", {"title": "K"}, ctx())
+    assert store.failure_writes == []

@@ -286,8 +286,10 @@ class DomainService:
                 failed[entry.id] = redact(f"{entry.topic}: {type(exc).__name__}: {exc}")  # stored and returned
             else:
                 delivered.append(entry.id)
-        await outbox.mark_outbox_done(delivered)
-        await outbox.record_outbox_failures(failed)
+        if delivered:
+            await outbox.mark_outbox_done(delivered)
+        if failed:  # a clean commit costs no extra store round trip
+            await outbox.record_outbox_failures(failed)
         return delivered, failed
 
     async def relay_outbox(
