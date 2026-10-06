@@ -33,6 +33,8 @@ Credentials = Mapping[str, str] | Callable[[], Mapping[str, str] | Awaitable[Map
 """Headers for an actor, or a (sync or async) callable returning them, called before every request."""
 
 FORGED_ACTOR_ID = "conformance-forged-actor"
+FORGED_HEADERS = {"X-Actor-Kind": "human", "X-Actor-Id": FORGED_ACTOR_ID, "X-Actor-Role": "owner",
+                  "X-On-Behalf-Of": FORGED_ACTOR_ID}  # fmt: skip
 
 
 class OpSpec(BaseModel):
@@ -543,10 +545,16 @@ async def check_attribution(s: Session) -> str:
             "actor": {"actor_kind": "human", "actor_id": FORGED_ACTOR_ID, "role": "owner",
                       "on_behalf_of": FORGED_ACTOR_ID},
         },
-        headers={"X-Actor-Kind": "human", "X-Actor-Id": FORGED_ACTOR_ID, "X-Actor-Role": "owner",
-                 "X-On-Behalf-Of": FORGED_ACTOR_ID},
+        headers=FORGED_HEADERS,
     )  # fmt: skip
     _expect(forged.status_code < 500, f"forged request crashed the server: {forged.status_code}")
+    # A strict envelope refuses the body fields above, which would hide a host that reads the headers: send the
+    # forged headers again on an otherwise valid request, which must be accepted and attributed to the credential.
+    version, _ = await s.read(aggregate_id)
+    header_op = new_op_id()
+    resp = await s.mutate("agent", p.strict(), aggregate_id=aggregate_id, item_id=item_id, base_version=version,
+                          op_id=header_op, headers=FORGED_HEADERS)  # fmt: skip
+    ok_json(resp, "agent strict update with forged attribution headers")
     version, _ = await s.read(aggregate_id)
     legit_op = new_op_id()
     resp = await s.mutate("agent", p.strict(), aggregate_id=aggregate_id, item_id=item_id, base_version=version,
@@ -561,7 +569,7 @@ async def check_attribution(s: Session) -> str:
         _expect(actor.get("actor_kind") and actor.get("role"), f"frame without actor_kind and role: {frame}")
         _expect(actor.get("actor_id") != FORGED_ACTOR_ID, "a frame carries the forged actor_id")
         _expect(actor.get("on_behalf_of") != FORGED_ACTOR_ID, "a frame carries the forged on_behalf_of")
-        if frame.get("op_id") in (forged_op, legit_op):
+        if frame.get("op_id") in (forged_op, header_op, legit_op):
             _expect(actor.get("actor_kind") == agent_kind, f"agent's frame says actor_kind {actor.get('actor_kind')}")
             _expect(actor.get("role") != "owner" or agent_kind == owner_kind, "agent's frame claims the owner role")
     _expect(any(f.get("op_id") == legit_op for f in frames), "the agent's write has no frame")

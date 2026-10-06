@@ -10,9 +10,11 @@ import uuid
 
 import httpx
 import pytest
+from fastapi import Header
 
 from domain_state.testing.conformance import run_conformance
-from tests.conformance.apps import bearer, estimate_setup, research_setup
+from domain_state.types import Principal
+from tests.conformance.apps import Identities, bearer, estimate_setup, research_setup
 
 
 class Proxy:
@@ -234,3 +236,23 @@ async def test_a_broken_variant_lowers_the_reported_level():
         app, profile = estimate_setup()
         levels[wrap] = (await run_conformance(wrap(app) if wrap else app, profile)).level
     assert levels == {None: "L3", LastWriterWins: "none", EscalatesGuardedWrites: "L1"}
+
+
+class TrustsOnBehalfOfHeader(Identities):
+    """A host bug no proxy can fake: the credential dependency takes the principal from a request header."""
+
+    async def principal(  # type: ignore[override]
+        self, authorization: str | None = Header(None), x_on_behalf_of: str | None = Header(None)
+    ) -> Principal:
+        principal = await super().principal(authorization)
+        return principal.model_copy(update={"on_behalf_of": x_on_behalf_of}) if x_on_behalf_of else principal
+
+
+@pytest.mark.parametrize("setup", [estimate_setup, research_setup], ids=["estimate", "research"])
+async def test_a_host_that_takes_on_behalf_of_from_a_header_fails_attribution(setup):
+    """R21/S6: the principal comes from the credential only. A forged header on an otherwise valid request is
+    accepted by the router, so C06 must look at that request's frame, not only at a request it refuses."""
+    app, profile = setup(identities=TrustsOnBehalfOfHeader())
+    report = await run_conformance(app, profile)
+    failed = {r.id for r in report.results if not r.passed and not r.skipped}
+    assert "C06" in failed, report.to_markdown()

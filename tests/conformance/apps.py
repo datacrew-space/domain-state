@@ -77,9 +77,10 @@ def make_store(kind: str | Any) -> Any:
 
 
 def make_app(
-    domain, store_kind: str | Any = "memory", **service_kwargs: Any
+    domain, store_kind: str | Any = "memory", identities: Identities | None = None, **service_kwargs: Any
 ) -> tuple[FastAPI, DomainService, Identities]:
-    identities = Identities()
+    """`identities` swaps in a host whose credential handling is under test (e.g. one that is broken)."""
+    identities = identities or Identities()
     service = DomainService(domain, make_store(store_kind), ScopeAuthorizer(), **service_kwargs)
     app = FastAPI()
     app.include_router(build_router(domain, service, identities.principal))
@@ -92,8 +93,10 @@ def actors(identities: Identities) -> dict[str, Any]:
     return {"owner": bearer("t-owner"), "agent": bearer("t-agent"), "other_scope": bearer("t-other")}
 
 
-def estimate_setup(store_kind: str | Any = "memory") -> tuple[FastAPI, ConformanceProfile]:
-    app, _, identities = make_app(estimate_domain.domain, store_kind)
+def estimate_setup(
+    store_kind: str | Any = "memory", identities: Identities | None = None
+) -> tuple[FastAPI, ConformanceProfile]:
+    app, _, identities = make_app(estimate_domain.domain, store_kind, identities)
     profile = ConformanceProfile(
         actors=actors(identities),
         aggregate_path="/estimates",
@@ -108,8 +111,10 @@ def estimate_setup(store_kind: str | Any = "memory") -> tuple[FastAPI, Conforman
     return app, profile
 
 
-def research_setup(store_kind: str | Any = "memory") -> tuple[FastAPI, ConformanceProfile]:
-    app, _, identities = make_app(research_domain.domain, store_kind)
+def research_setup(
+    store_kind: str | Any = "memory", identities: Identities | None = None
+) -> tuple[FastAPI, ConformanceProfile]:
+    app, _, identities = make_app(research_domain.domain, store_kind, identities)
     profile = ConformanceProfile(
         actors=actors(identities),
         aggregate_path="/projects",
