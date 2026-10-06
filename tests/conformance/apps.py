@@ -24,6 +24,10 @@ OWNER = Principal(actor_id="p-owner", actor_kind=ActorKind.human, role="owner")
 AGENT = Principal(
     actor_id="p-agent", actor_kind=ActorKind.agent, role="agent:author", ai_assisted=True, agent_run_id="run-7"
 )
+DELEGATED = Principal(
+    actor_id="p-agent", actor_kind=ActorKind.agent, role="agent:author", ai_assisted=True, agent_run_id="run-8",
+    on_behalf_of="p-owner",
+)  # fmt: skip
 OTHER = Principal(actor_id="p-other", actor_kind=ActorKind.human, role="owner")
 SYSTEM = Principal(actor_id="p-system", actor_kind=ActorKind.system, role="owner")
 SCOPE_OF = {"p-owner": "scope-a", "p-agent": "scope-a", "p-other": "scope-b"}
@@ -45,7 +49,9 @@ class Identities:
     rename or an anonymous-to-real-account claim does (R21): the credential changes, the principal id does not."""
 
     def __init__(self) -> None:
-        self.tokens: dict[str, Principal] = {"t-owner": OWNER, "t-agent": AGENT, "t-other": OTHER}
+        self.tokens: dict[str, Principal] = {
+            "t-owner": OWNER, "t-agent": AGENT, "t-delegated": DELEGATED, "t-other": OTHER,
+        }  # fmt: skip
 
     async def principal(self, authorization: str | None = Header(None)) -> Principal:
         token = (authorization or "").removeprefix("Bearer ").strip()
@@ -90,7 +96,12 @@ def make_app(
 
 
 def actors(identities: Identities) -> dict[str, Any]:
-    return {"owner": bearer("t-owner"), "agent": bearer("t-agent"), "other_scope": bearer("t-other")}
+    return {
+        "owner": bearer("t-owner"),
+        "agent": bearer("t-agent"),
+        "delegated": bearer("t-delegated"),
+        "other_scope": bearer("t-other"),
+    }
 
 
 def estimate_setup(

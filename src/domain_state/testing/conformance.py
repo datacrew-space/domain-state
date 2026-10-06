@@ -76,7 +76,8 @@ class ConformanceProfile(BaseModel):
     `guarded_value` by `guarded_allowed_actor` but not by `guarded_denied_actor`. `strict_patch` is a merge
     patch for the strict item update; `strict_op` / `commutative_op` / `archive_op` override the defaults
     (PATCH the item; PUT its verdict dismissed). `rename_identity(actor) -> new credentials` enables check 11;
-    `citation` enables check 12.
+    `citation` enables check 12. `actors` may also name `delegated`: an agent credential acting for
+    `owner` (R21 `on_behalf_of`), which check 11 then writes as before and after the rename.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -741,33 +742,43 @@ async def check_identity_rename(s: Session) -> str:
     p = s.profile
     if p.rename_identity is None:
         raise _Skip("profile supplies no rename_identity hook")
+    delegated = "delegated" in s.credentials
     aggregate_id, item_id, version = await s.fixture()
     first_op = new_op_id()
     resp = await s.mutate("owner", p.strict(), aggregate_id=aggregate_id, item_id=item_id, base_version=version,
                           op_id=first_op)  # fmt: skip
     ok_json(resp, "write before the rename")
+    delegated_items = [(await s.create_item(aggregate_id, "delegated"))[0]] if delegated else []
     s.credentials["owner"] = await p.rename_identity("owner")
     version, _ = await s.read(aggregate_id)
     second_op = new_op_id()
     resp = await s.mutate("owner", p.archive(), aggregate_id=aggregate_id, item_id=item_id, base_version=version,
                           op_id=second_op)  # fmt: skip
     ok_json(resp, "write after the rename")
+    if delegated:
+        delegated_items.append((await s.create_item(aggregate_id, "delegated"))[0])
     frames = await s.history(aggregate_id)
     before = {f["actor"]["actor_id"] for f in frames if f.get("op_id") == first_op}
     after = {f["actor"]["actor_id"] for f in frames if f.get("op_id") == second_op}
     _expect(len(before) == 1 and before == after, f"actor ids differ across the rename: {before} vs {after}")
+    principal = before.pop()
+    if not delegated:
+        return f"frames before and after the rename name the same principal {principal}; no delegated actor"
 
-    # The principal (R21) survives the rename too: `on_behalf_of` when a frame has one, else the actor itself.
-    def principal_of(frame: dict) -> str:
-        return frame["actor"].get("on_behalf_of") or frame["actor"]["actor_id"]
-
-    principals_before = {principal_of(f) for f in frames if f.get("op_id") == first_op}
-    principals_after = {principal_of(f) for f in frames if f.get("op_id") == second_op}
-    _expect(
-        len(principals_before) == 1 and principals_before == principals_after,
-        f"principal ids differ across the rename: {principals_before} vs {principals_after}",
+    # Owner decision on #17: the principal a delegated agent writes for (`on_behalf_of`, R21) survives the rename
+    # too, and it is the same stable id the user's own writes carry as `actor_id`.
+    for when, delegated_item in zip(("before", "after"), delegated_items, strict=True):
+        created = [f for f in frames if f.get("item_id") == delegated_item and f.get("type") == "item_created"]
+        _expect(created, f"the delegated write {when} the rename has no item_created frame")
+        on_behalf_of = {f["actor"].get("on_behalf_of") for f in created}
+        _expect(
+            on_behalf_of == {principal},
+            f"a delegated write {when} the rename names on_behalf_of {on_behalf_of}, not the user {principal}",
+        )
+    return (
+        f"frames before and after the rename name the same principal {principal}, delegated ones as "
+        f"on_behalf_of {principal}"
     )
-    return f"frames before and after the rename name the same principal {before.pop()}"
 
 
 async def check_citations(s: Session) -> str:

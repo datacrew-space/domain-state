@@ -256,3 +256,29 @@ async def test_a_host_that_takes_on_behalf_of_from_a_header_fails_attribution(se
     report = await run_conformance(app, profile)
     failed = {r.id for r in report.results if not r.passed and not r.skipped}
     assert "C06" in failed, report.to_markdown()
+
+
+class OnBehalfOfFollowsTheHandle(Identities):
+    """A host bug: delegated tokens name the user by a handle that a rename changes, not by the stable id."""
+
+    async def rename(self, actor: str) -> dict[str, str]:
+        renamed = await super().rename(actor)
+        delegated = self.tokens["t-delegated"]
+        self.tokens["t-delegated"] = delegated.model_copy(update={"on_behalf_of": f"{delegated.on_behalf_of}-new"})
+        return renamed
+
+
+async def test_a_host_whose_on_behalf_of_changes_on_rename_fails_identity_rename():
+    """Owner decision on #17: conformance test 11 must hold for `on_behalf_of` too, so it writes as a delegated
+    agent before and after the rename."""
+    app, profile = estimate_setup(identities=OnBehalfOfFollowsTheHandle())
+    report = await run_conformance(app, profile)
+    failed = {r.id for r in report.results if not r.passed and not r.skipped}
+    assert "C11" in failed, report.to_markdown()
+
+
+async def test_identity_rename_checks_the_delegated_principal_when_the_profile_names_one():
+    app, profile = estimate_setup()
+    report = await run_conformance(app, profile, checks=["C11"])
+    (result,) = report.results
+    assert result.passed and "on_behalf_of p-owner" in result.evidence, report.to_markdown()
