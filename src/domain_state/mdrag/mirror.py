@@ -69,7 +69,8 @@ Action = Literal["upsert", "withdraw"]
 @dataclass(frozen=True)
 class MirrorCaller:
     """Who a mirror write is made as. `credential` is forwarded to mdrag as given; `principal_id` is the stable
-    id of the original actor (R21), recorded as the Annotation's `annotator_id`. Never an email."""
+    id of the write's principal (R21: `frame.actor.principal_id`, so the user for a delegated write, not the
+    agent), recorded as the Annotation's `annotator_id`. Never an email."""
 
     credential: MdragCredential
     principal_id: str
@@ -78,7 +79,7 @@ class MirrorCaller:
 
 CallerForEntry = Callable[[OutboxEntry], Awaitable[MirrorCaller]]
 """The host's answer to "who is this entry mirrored as?". The outbox entry names the aggregate and version, so a
-host can look the original actor up from its op log and mint or exchange the credential to go with it."""
+host can look the original write up from its op log (its frame's `actor.principal_id`) and mint or exchange the credential to go with it."""
 
 CollectionForEntry = Callable[[OutboxEntry], str]
 

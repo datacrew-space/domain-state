@@ -13,7 +13,14 @@
 
 - `Principal.on_behalf_of` and `ActorRef.on_behalf_of` (#17, #25, R21): the delegating user's stable id on frames,
   with `actor_id` staying the agent. `ActorRef.principal_id` gives `on_behalf_of` or, for direct writes and frames
-  stored before this field, the `actor_id`. Additive; stored frames need no migration.
+  stored before this field, the `actor_id`. Stored frames need no migration. A direct write's frame omits the key
+  (and `on_behalf_of == actor_id` is normalised to None), so it is byte-identical to a pre-0.1.0 frame. A
+  delegated frame carries `actor.on_behalf_of`, which an older wheel rejects (`ActorRef` is `extra="forbid"`):
+  upgrade every reader of frames (history clients, `EventSink` consumers) before a writer records delegated
+  writes, and do not roll a writer back past 0.1.0 once it has.
+- Conformance: a profile may name a `delegated` actor (an agent acting for `owner`); C11 then checks that
+  `on_behalf_of` is the owner's stable id before and after the rename. C06 also sends the forged attribution
+  headers on a valid request, so a host that reads `X-On-Behalf-Of` or `X-Actor-Id` fails.
 - `register_run_records(..., enqueue_args=)` and `register_decision_requests(..., request_args=)`: a subclass of
   the library's args model supplies the extra required fields of a `RunRecord` / `DecisionRequest` subclass, so
   an app keeps the library verbs and the `truthful_answer` guard. `rerun_run` copies the extras. Mismatches raise
