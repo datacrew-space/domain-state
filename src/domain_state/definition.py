@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from domain_state.errors import NotFoundError
 from domain_state.fields import FieldClass, RefPolicy, spec_of
 from domain_state.model import AGGREGATE_SYSTEM_FIELDS, ITEM_SYSTEM_FIELDS, Aggregate, Item, collections_of
+from domain_state.ops import Outline
 from domain_state.patch import value_object_type
 from domain_state.types import Concurrency
 
@@ -24,6 +25,11 @@ if TYPE_CHECKING:
     from domain_state.ops import OpContext
     from domain_state.ports import OutboxMessage
     from domain_state.service import Draft
+
+
+class OutlineExtrasError(ValueError):
+    """An `outline_extras` registration or result is unusable: the model is not an `Outline` subclass, the type
+    already has extras, or the hook returned a field the library's own outline already owns."""
 
 
 class NoArgs(BaseModel):
@@ -195,6 +201,8 @@ class AggregateType:
         self.views: dict[str, View] = {}
         self.outbox_producers: list[OutboxProducer] = []
         self.item_hooks: list[ItemHook] = []
+        self.outline_model: type[Outline] = Outline
+        self.outline_extras_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         self._validate()
 
     def _validate(self) -> None:
@@ -317,6 +325,24 @@ class AggregateType:
         type; its messages are written to the outbox in the same transaction (R32). Usable as a decorator."""
         self.outbox_producers.append(producer)
         return producer
+
+    def outline_extras(
+        self, model: type[Outline]
+    ) -> Callable[[Callable[[dict[str, Any]], dict[str, Any]]], Callable[[dict[str, Any]], dict[str, Any]]]:
+        """Extend this type's outline (R26). `model` is a subclass of `Outline` declaring the extra fields; the
+        decorated function takes the loaded aggregate state and returns those fields as a dict. It runs on the same
+        load as the library's own fold, so one `version` covers the whole outline."""
+        if not (isinstance(model, type) and issubclass(model, Outline)):
+            raise OutlineExtrasError(f"{self.name}: outline model {model!r} must be a subclass of Outline")
+        if self.outline_extras_fn is not None:
+            raise OutlineExtrasError(f"outline extras already registered on {self.name}")
+
+        def register(extras: Callable[[dict[str, Any]], dict[str, Any]]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+            self.outline_model = model
+            self.outline_extras_fn = extras
+            return extras
+
+        return register
 
     def view(
         self, name: str, *, depends_on: Sequence[str] | None = None

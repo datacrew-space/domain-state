@@ -29,7 +29,7 @@ from domain_state.fastapi.errors import ERROR_RESPONSES_READ, ERROR_RESPONSES_WR
 from domain_state.fastapi.openapi import EXTENSION, check_unique, operation_id
 from domain_state.frames import Changes, Frame
 from domain_state.model import Item, Verdict
-from domain_state.ops import ItemRead, MutationResult, Op, OpContext, Outline, ReadResult
+from domain_state.ops import ItemRead, MutationResult, Op, OpContext, ReadResult
 from domain_state.patch import make_create_model, make_patch_model
 from domain_state.service import DomainService
 from domain_state.types import Concurrency, Principal
@@ -274,7 +274,7 @@ class _Builder:
             return result
 
         self.add(
-            at, "GET", f"{base}/outline", outline, verb="outline", target=name, response_model=Outline, write=False,
+            at, "GET", f"{base}/outline", outline, verb="outline", target=name, response_model=at.outline_model, write=False,
             summary=f"Outline a {name}: item ids, titles, verdicts, statuses and counts, no bodies.",
             extension={"op": "outline"},
         )  # fmt: skip

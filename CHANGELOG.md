@@ -11,6 +11,11 @@
 
 ### Added
 
+- `AggregateType.outline_extras(model)` (#27, R26): an `Outline` subclass plus a function `(state) -> dict` that adds
+  typed fields to a type's outline, folded from the same load so one `version` covers them. The generated
+  `outline` route and OpenAPI document use the declared model. `OutlineExtrasError` for a model that is not an
+  `Outline` subclass, a second registration, or extras that set a library field. Types that declare none are
+  unchanged.
 - `register_run_records(..., enqueue_args=)` and `register_decision_requests(..., request_args=)`: a subclass of
   the library's args model supplies the extra required fields of a `RunRecord` / `DecisionRequest` subclass, so
   an app keeps the library verbs and the `truthful_answer` guard. `rerun_run` copies the extras. Mismatches raise
