@@ -65,6 +65,7 @@ async def test_history_names_the_principal_from_the_credential(http, estimate_id
         "actor_kind": "agent",
         "role": "agent:author",
         "agent_run_id": "run-1",
+        "on_behalf_of": None,
     }
     assert frame["ai_assisted"] is True
 

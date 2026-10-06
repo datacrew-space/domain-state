@@ -953,7 +953,10 @@ class _Working:
 
 
 def _fingerprint(ctx: OpContext, body: Any) -> str:
-    payload = json.dumps({"actor": ctx.principal.actor_id, "body": body}, sort_keys=True, default=str)
+    fingerprinted: dict[str, Any] = {"actor": ctx.principal.actor_id, "body": body}
+    if ctx.principal.on_behalf_of is not None:  # absent when None, so fingerprints of direct writes are unchanged
+        fingerprinted["on_behalf_of"] = ctx.principal.on_behalf_of
+    payload = json.dumps(fingerprinted, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

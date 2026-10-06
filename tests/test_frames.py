@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
-from domain_state.errors import ValidationFailedError
-from domain_state.frames import Delta, FullView, reduce_frames
+from domain_state.errors import IdempotencyMismatchError, ValidationFailedError
+from domain_state.frames import FRAME_LIST, Delta, FullView, reduce_frames
 from domain_state.model import Verdict
+from domain_state.types import ActorKind, Principal
 from tests.conftest import AGENT, OWNER, ctx
 
 
@@ -140,3 +142,49 @@ async def test_derived_from_must_point_at_existing_items(research, project):
 
     with pytest.raises(RefBrokenError):
         await research.create_item("project", project, "findings", {"title": "f", "derived_from": ["ghost"]}, ctx())
+
+
+DELEGATED = Principal(
+    actor_id="agent-emma", actor_kind=ActorKind.agent, role="agent:author", ai_assisted=True,
+    agent_run_id="run-2", on_behalf_of="u-owner",
+)  # fmt: skip
+
+
+async def test_a_delegated_write_records_the_user_as_principal_and_the_agent_as_actor(estimates, estimate):
+    await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(DELEGATED))
+    frame = (await estimates.history("estimate", estimate, OWNER))[-1]
+    assert frame.actor.actor_id == "agent-emma" and frame.actor.actor_kind == "agent"
+    assert frame.actor.on_behalf_of == "u-owner"
+    assert frame.actor.principal_id == "u-owner"
+    assert frame.ai_assisted is True
+
+
+async def test_a_direct_write_has_the_actor_as_its_own_principal(estimates, estimate):
+    await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(OWNER))
+    frame = (await estimates.history("estimate", estimate, OWNER))[-1]
+    assert frame.actor.on_behalf_of is None
+    assert frame.actor.principal_id == "u-owner"
+
+
+async def test_a_frame_stored_before_on_behalf_of_existed_still_reads_and_falls_back_to_the_actor(estimates, estimate):
+    await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, ctx(AGENT))
+    frame = (await estimates.history("estimate", estimate, OWNER))[-1]
+    legacy = frame.model_dump(mode="json")
+    del legacy["actor"]["on_behalf_of"]
+    parsed = FRAME_LIST.validate_python([legacy])[0]
+    assert parsed.actor.on_behalf_of is None
+    assert parsed.actor.principal_id == "agent-emma"
+
+
+def test_on_behalf_of_must_not_be_empty():
+    with pytest.raises(ValidationError):
+        Principal(actor_id="a", actor_kind=ActorKind.agent, role="r", on_behalf_of="")
+
+
+async def test_a_delegated_write_does_not_replay_a_direct_write_with_the_same_op_id(estimates, estimate):
+    shared = ctx(AGENT, op_id="op-shared")
+    await estimates.create_item("estimate", estimate, "line_items", {"title": "T"}, shared)
+    with pytest.raises(IdempotencyMismatchError):
+        await estimates.create_item(
+            "estimate", estimate, "line_items", {"title": "T"}, ctx(DELEGATED, op_id="op-shared")
+        )

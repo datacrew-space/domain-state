@@ -375,7 +375,10 @@ class DomainService:
         create has none, so the key is the nearest thing: the scope it lands in and the principal making it. Two
         callers in different scopes (or two principals) never collide on an op_id, and a mismatch can only come
         from the caller's own earlier request."""
-        return f"{kind}:{type_name}:{scope_id or ''}:{ctx.principal.actor_id}"
+        key = f"{kind}:{type_name}:{scope_id or ''}:{ctx.principal.actor_id}"
+        if ctx.principal.on_behalf_of is not None:  # one agent acting for two users must not share a key
+            key += f":{ctx.principal.on_behalf_of}"
+        return key
 
     async def _before_commit(self, work: _Working) -> None:
         """Everything that runs on the proposed state after the ops and before the commit: item hooks (which may

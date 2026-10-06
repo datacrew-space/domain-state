@@ -11,7 +11,7 @@ import time
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ActorKind(StrEnum):
@@ -25,7 +25,12 @@ class ActorKind(StrEnum):
 
 
 class Principal(BaseModel):
-    """The acting identity for one request. `actor_id` must be a stable principal id, not an email (R21)."""
+    """The acting identity for one request. `actor_id` must be a stable principal id, not an email (R21).
+
+    `on_behalf_of` is the stable principal id of the user a delegated agent acts for (R21). It is None for a
+    direct write, where the actor is its own principal. Role and scope are the host's concern: the user's grant
+    narrowed by the token scope.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -34,10 +39,15 @@ class Principal(BaseModel):
     role: str
     ai_assisted: bool = False
     agent_run_id: str | None = None
+    on_behalf_of: str | None = Field(default=None, min_length=1)
 
     def ref(self) -> ActorRef:
         return ActorRef(
-            actor_id=self.actor_id, actor_kind=self.actor_kind, role=self.role, agent_run_id=self.agent_run_id
+            actor_id=self.actor_id,
+            actor_kind=self.actor_kind,
+            role=self.role,
+            agent_run_id=self.agent_run_id,
+            on_behalf_of=self.on_behalf_of,
         )
 
 
@@ -50,6 +60,14 @@ class ActorRef(BaseModel):
     actor_kind: ActorKind
     role: str
     agent_run_id: str | None = None
+    on_behalf_of: str | None = Field(default=None, min_length=1)
+    """The user a delegated agent acted for. None on a direct write and on frames stored before this field
+    existed; read `principal_id` rather than testing this for None."""
+
+    @property
+    def principal_id(self) -> str:
+        """Who the write was for: `on_behalf_of` when set, else the actor itself (direct writes, legacy rows)."""
+        return self.on_behalf_of if self.on_behalf_of is not None else self.actor_id
 
 
 class ErrorCode(StrEnum):

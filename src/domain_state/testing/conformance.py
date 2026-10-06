@@ -539,9 +539,12 @@ async def check_attribution(s: Session) -> str:
         "agent", p.strict(), aggregate_id=aggregate_id, item_id=item_id, base_version=version, op_id=forged_op,
         extra={
             "actor_kind": "human", "actor_id": FORGED_ACTOR_ID, "role": "owner", "ai_assisted": False,
-            "actor": {"actor_kind": "human", "actor_id": FORGED_ACTOR_ID, "role": "owner"},
+            "on_behalf_of": FORGED_ACTOR_ID,
+            "actor": {"actor_kind": "human", "actor_id": FORGED_ACTOR_ID, "role": "owner",
+                      "on_behalf_of": FORGED_ACTOR_ID},
         },
-        headers={"X-Actor-Kind": "human", "X-Actor-Id": FORGED_ACTOR_ID, "X-Actor-Role": "owner"},
+        headers={"X-Actor-Kind": "human", "X-Actor-Id": FORGED_ACTOR_ID, "X-Actor-Role": "owner",
+                 "X-On-Behalf-Of": FORGED_ACTOR_ID},
     )  # fmt: skip
     _expect(forged.status_code < 500, f"forged request crashed the server: {forged.status_code}")
     version, _ = await s.read(aggregate_id)
@@ -557,6 +560,7 @@ async def check_attribution(s: Session) -> str:
         actor = frame.get("actor") or {}
         _expect(actor.get("actor_kind") and actor.get("role"), f"frame without actor_kind and role: {frame}")
         _expect(actor.get("actor_id") != FORGED_ACTOR_ID, "a frame carries the forged actor_id")
+        _expect(actor.get("on_behalf_of") != FORGED_ACTOR_ID, "a frame carries the forged on_behalf_of")
         if frame.get("op_id") in (forged_op, legit_op):
             _expect(actor.get("actor_kind") == agent_kind, f"agent's frame says actor_kind {actor.get('actor_kind')}")
             _expect(actor.get("role") != "owner" or agent_kind == owner_kind, "agent's frame claims the owner role")
@@ -744,6 +748,17 @@ async def check_identity_rename(s: Session) -> str:
     before = {f["actor"]["actor_id"] for f in frames if f.get("op_id") == first_op}
     after = {f["actor"]["actor_id"] for f in frames if f.get("op_id") == second_op}
     _expect(len(before) == 1 and before == after, f"actor ids differ across the rename: {before} vs {after}")
+
+    # The principal (R21) survives the rename too: `on_behalf_of` when a frame has one, else the actor itself.
+    def principal_of(frame: dict) -> str:
+        return frame["actor"].get("on_behalf_of") or frame["actor"]["actor_id"]
+
+    principals_before = {principal_of(f) for f in frames if f.get("op_id") == first_op}
+    principals_after = {principal_of(f) for f in frames if f.get("op_id") == second_op}
+    _expect(
+        len(principals_before) == 1 and principals_before == principals_after,
+        f"principal ids differ across the rename: {principals_before} vs {principals_after}",
+    )
     return f"frames before and after the rename name the same principal {before.pop()}"
 
 

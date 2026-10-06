@@ -11,6 +11,9 @@
 
 ### Added
 
+- `Principal.on_behalf_of` and `ActorRef.on_behalf_of` (#17, #25, R21): the delegating user's stable id on frames,
+  with `actor_id` staying the agent. `ActorRef.principal_id` gives `on_behalf_of` or, for direct writes and frames
+  stored before this field, the `actor_id`. Additive; stored frames need no migration.
 - `register_run_records(..., enqueue_args=)` and `register_decision_requests(..., request_args=)`: a subclass of
   the library's args model supplies the extra required fields of a `RunRecord` / `DecisionRequest` subclass, so
   an app keeps the library verbs and the `truthful_answer` guard. `rerun_run` copies the extras. Mismatches raise

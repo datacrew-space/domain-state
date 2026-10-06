@@ -96,7 +96,9 @@ class TrustsBodyActor(Proxy):
     async def handle(self, client, method, path, headers, body):
         if isinstance(body, dict) and body.get("actor_kind") == "human":
             body = {
-                k: v for k, v in body.items() if k not in ("actor_kind", "actor_id", "role", "ai_assisted", "actor")
+                k: v
+                for k, v in body.items()
+                if k not in ("actor_kind", "actor_id", "role", "ai_assisted", "actor", "on_behalf_of")
             }
             headers = as_owner(headers)
         return await super().handle(client, method, path, headers, body)
