@@ -4,6 +4,7 @@
 
 ### Breaking
 
+- `requires-python` is now `>=3.13` (was `>=3.11`), the house minimum. CI and the release wheel build run on 3.13.
 - `SourceResolver.resolve(document_id, collection_id)` is now `resolve(document_id, collection_id, ctx)`, where
   `ctx` is the request's `OpContext`, so a lookup is made as the caller (mdrag#1639, R23). `quotation_in_source`
   passes it for you. A custom `SourceResolver` must accept the third argument; `FakeSourceResolver` already does.

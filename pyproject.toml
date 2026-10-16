@@ -3,7 +3,7 @@ name = "domain-state"
 version = "0.0.1"
 description = "Specification and base implementation of domain state that agents and humans maintain through a FastAPI API"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 license = "MIT"
 dependencies = [
     "pydantic>=2.12",
