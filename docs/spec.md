@@ -134,7 +134,7 @@ Codes are a closed registry: `validation_failed`, `field_not_writable`, `version
 
 ## 7. Reads and derived views
 
-**R26. Required reads:** `GET /{id}` (full), `GET /{id}/outline` (ids, titles, statuses, counts; small enough to always fit in context), `GET /{id}/items/{type}/{item_id}`, `GET /{id}/history`, `GET /{id}/changes`.
+**R26. Required reads:** `GET /{id}` (full), `GET /{id}/outline` (ids, titles, statuses, counts; small enough to always fit in context; an aggregate type MAY extend it with typed extras folded from the same load, so one `version` covers them (an `Outline` subclass plus an `outline_extras(state)` hook, v0.1.0)), `GET /{id}/items/{type}/{item_id}`, `GET /{id}/history`, `GET /{id}/changes`.
 
 **R27. Derived views** are declared, computed on read, never stored: `GET /{id}/views/{name}` (`totals`, `gaps`, `progress`). Progress and completeness MUST be derived. A mutation response lists the views it invalidated (`derived_stale`).
 
