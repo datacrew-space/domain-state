@@ -16,7 +16,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
-from domain_state.definition import AggregateType, Domain
+from domain_state.definition import AggregateType, Domain, OutlineExtrasError
 from domain_state.errors import (
     DomainError,
     FieldNotWritableError,
@@ -694,14 +694,29 @@ class DomainService:
                     )
                 )
         lifecycle = at.cls.lifecycle
-        return Outline(
-            aggregate_id=aggregate_id,
-            type=at.name,
-            version=stored.version,
-            status=stored.state.get(lifecycle.field) if lifecycle is not None else None,
-            counts={c: len(stored.state.get(c, [])) for c in at.collections},
-            items=entries,
-        )
+        base = {
+            "aggregate_id": aggregate_id,
+            "type": at.name,
+            "version": stored.version,
+            "status": stored.state.get(lifecycle.field) if lifecycle is not None else None,
+            "counts": {c: len(stored.state.get(c, [])) for c in at.collections},
+            "items": entries,
+        }
+        if at.outline_extras_fn is None:
+            return Outline(**base)
+        extras = at.outline_extras_fn(stored.state)
+        if not isinstance(extras, dict):
+            raise OutlineExtrasError(f"outline extras of {at.name} must return a dict, got {type(extras).__name__}")
+        owned = sorted(base.keys() & extras.keys())
+        if owned:
+            raise OutlineExtrasError(f"outline extras of {at.name} may not set library fields {owned}")
+        undeclared = sorted(extras.keys() - at.outline_model.model_fields.keys())
+        if undeclared:
+            raise OutlineExtrasError(
+                f"outline extras of {at.name} returned fields {undeclared} that {at.outline_model.__name__} "
+                "does not declare"
+            )
+        return at.outline_model(**base, **extras)
 
     async def history(
         self, type_name: str, aggregate_id: str, principal: Principal, *, item_id: str | None = None
