@@ -118,7 +118,7 @@ Mutations take `op_id` and `base_version` as **body fields on a request envelope
 
 `examples/estimate_domain.py`: a small estimate (rooms are not needed; `line_items`, a `status` lifecycle, a guarded `approved_by`, a derived `totals` view, a `mark_not_needed` verb setting status and reason together). It exists to run conformance and to be the file the skills point at. `examples/README.md` says what each part demonstrates.
 
-## Skills (live in the umbrella's `.agents/skills/`, not in this package)
+## Skills (live in this repo's `.agents/skills/`, not in the Python package)
 
 | Skill | Role | Points at |
 |---|---|---|

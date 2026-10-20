@@ -1,7 +1,7 @@
 # Spec: Domain-state backend (draft v0.3)
 
-**Status:** Draft v0.3, 2026-09-26. Revised after dry runs against bid-buddy, the onlyalix blog and Pattern Hunter's ADR-0049 Hunt contract (`docs/specs/domain-state-dry-runs.md`); changes are tagged (v0.2) and (v0.3). Destined for the mdrag repo as a wire contract, a Python reference implementation and a conformance harness. Each domain (BidBuddy, STORM, blog) implements it in its own API.
-**Pattern doc (the why):** `docs/patterns/stateful-objects-agents-manipulate.md`
+**Status:** Draft v0.3, 2026-09-26. Revised after dry runs against bid-buddy, the onlyalix blog and Pattern Hunter's ADR-0049 Hunt contract (`docs/dry-runs/bid-buddy-onlyalix.md`); changes are tagged (v0.2) and (v0.3). Destined for the mdrag repo as a wire contract, a Python reference implementation and a conformance harness. Each domain (BidBuddy, STORM, blog) implements it in its own API.
+**Pattern doc (the why):** `docs/pattern.md`
 **Terms:** *domain state* = durable, editable, API-owned data that humans and agents both work on. *Domain object* = one aggregate instance. *Artifact* keeps its CONTEXT.md meaning (read-only generated content) and may be rendered from a domain object.
 **Keywords:** MUST, SHOULD, MAY per RFC 2119.
 
@@ -205,4 +205,4 @@ Not a workflow engine (run state belongs to pydantic-graph, Temporal or trigger.
 
 ## 14. Open questions
 
-See `docs/specs/domain-state-dry-runs.md`, section "Still open".
+See `docs/dry-runs/bid-buddy-onlyalix.md`, section "Still open".
