@@ -11,6 +11,7 @@
 name: CI
 
 on:
+    workflow_dispatch:
     push:
         branches: [main]
     pull_request:
@@ -18,9 +19,10 @@ on:
 permissions:
     contents: read
 
+# Superseded PR heads are cancelled; a run on main is never cancelled.
 concurrency:
-    group: ci-${{ github.ref }}
-    cancel-in-progress: true
+    group: ci-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
     test:
@@ -71,5 +73,22 @@ jobs:
                   echo "$out" | tail -5
                   if echo "$out" | grep -qE "SKIPPED|skipped"; then
                       echo "::error::Postgres tests were skipped; the database is not reachable"
+                      exit 1
+                  fi
+
+    # The only check branch protection and safe_merge.py need to require. Adding or
+    # renaming a job above never touches branch protection again.
+    ci-ok:
+        name: ci-ok
+        if: always()
+        needs: [test]
+        runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+        steps:
+            - name: All required jobs passed or were skipped
+              env:
+                  FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+              run: |
+                  if [ "$FAILED" = "true" ]; then
+                      echo "::error::A CI job failed or was cancelled."
                       exit 1
                   fi
