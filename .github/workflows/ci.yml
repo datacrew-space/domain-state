@@ -1,4 +1,10 @@
-# Runs the whole suite: unit tests, SQLite and Postgres store tests, and tests/conformance.
+# Lint comes from the shared Python CI (datacrew-space/ci-workflows python-ci.yml, pinned to a commit SHA).
+# The Postgres-backed test job stays local: the shared workflow has no hook for installing a database, and
+# this suite must run the postgres cases (it fails if they were skipped).
+#
+# run-test: false skips the shared test job, so only the shared lint runs here and the local test job below
+# is the one that runs the suite. The repo has no uv.lock on purpose (gitignored: a library); lint does not sync,
+# so no sync-args are needed.
 #
 # runs-on follows the house convention: the CI_RUNS_ON repo variable (a JSON string or array,
 # e.g. '["self-hosted","cubby"]') selects the self-hosted cubby runners; unset, it falls back to
@@ -6,8 +12,8 @@
 # if hosted runners are blocked (account billing).
 #
 # Postgres: tests/postgres_support.py reads DOMAIN_STATE_TEST_POSTGRES_DSN and skips the postgres cases
-# when it is unset, so this job installs a local Postgres and sets it. Each store gets its own throwaway
-# schema, so the shared server stays clean. The job fails if the postgres cases were skipped.
+# when it is unset, so the local test job installs a local Postgres and sets it. Each store gets its own
+# throwaway schema, so the shared server stays clean. The job fails if the postgres cases were skipped.
 name: CI
 
 on:
@@ -25,6 +31,13 @@ concurrency:
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+    python:
+        uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@34366bbe890d06a9a27839171f1f70f854661ff1
+        with:
+            runs-on: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
+            python-version: "3.12"
+            run-test: false
+
     test:
         runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
         timeout-minutes: 20
@@ -58,9 +71,6 @@ jobs:
             - name: Install
               run: pip install -e ".[dev]"
 
-            - name: Lint
-              run: ruff check . && ruff format --check .
-
             - name: Unit tests, SQLite and Postgres store tests
               run: pytest tests --ignore=tests/conformance -ra
 
@@ -81,7 +91,7 @@ jobs:
     ci-ok:
         name: ci-ok
         if: always()
-        needs: [test]
+        needs: [python, test]
         runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
         steps:
             - name: All required jobs passed or were skipped
