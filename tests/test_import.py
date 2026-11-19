@@ -72,7 +72,3 @@ async def test_import_dry_run_writes_nothing(estimates):
     result = await estimates.import_aggregate("estimate", DOC, ctx(dry_run=True))
     assert result.dry_run and result.version == 0
     await estimates.import_aggregate("estimate", DOC, ctx())
-
-
-def test_throwaway_negative_case():
-    assert 1 + 1 == 3
