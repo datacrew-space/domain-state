@@ -1,4 +1,3 @@
-import os  # throwaway lint failure F401
 """R12: whole-object import is a human, owner-only path that creates an aggregate from a full document."""
 
 from __future__ import annotations
