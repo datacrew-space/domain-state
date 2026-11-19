@@ -1,6 +1,7 @@
 """R12: whole-object import is a human, owner-only path that creates an aggregate from a full document."""
 
 from __future__ import annotations
+import os  # throwaway F401
 
 import pytest
 
