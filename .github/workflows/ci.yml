@@ -2,10 +2,9 @@
 # The Postgres-backed test job stays local: the shared workflow has no hook for installing a database, and
 # this suite must run the postgres cases (it fails if they were skipped).
 #
-# The shared workflow always runs its own `test` job too. It runs the whole suite with the Postgres cases
-# skipped (DOMAIN_STATE_TEST_POSTGRES_DSN unset), so it is redundant with the local job, not a gap. The repo
-# has no uv.lock on purpose (uv.lock is gitignored: a library, and pip install -e ".[dev]" resolves fresh), so
-# sync-args is empty instead of the default --locked.
+# run-test: false skips the shared test job, so only the shared lint runs here and the local test job below
+# is the one that runs the suite. The repo has no uv.lock on purpose (gitignored: a library); lint does not sync,
+# so no sync-args are needed.
 #
 # runs-on follows the house convention: the CI_RUNS_ON repo variable (a JSON string or array,
 # e.g. '["self-hosted","cubby"]') selects the self-hosted cubby runners; unset, it falls back to
@@ -33,11 +32,11 @@ concurrency:
 
 jobs:
     python:
-        uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@ec21bff529c509b492909bdbbfdc8e6d5ee41c9a
+        uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@34366bbe890d06a9a27839171f1f70f854661ff1
         with:
             runs-on: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
             python-version: "3.12"
-            sync-args: ""
+            run-test: false
 
     test:
         runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
