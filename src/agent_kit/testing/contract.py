@@ -32,7 +32,7 @@ from agent_kit.testing.fake import Scenario, ToolScenario
 AgentFactory = Callable[[Scenario], Agent]
 
 ENDPOINT = "http://app.test/mcp"
-SECRET = "contract-suite-credential-0123456789"
+SECRET = "contract-suite-credential-0123456789"  # pragma: allowlist secret - a fixed test value
 CLOSE_DEADLINE = 1.0
 
 
