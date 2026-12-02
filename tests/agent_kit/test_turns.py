@@ -1041,6 +1041,66 @@ async def test_a_run_keeps_a_digest_of_its_lock_token_never_the_token(world, run
     assert "lock_digest" in seen["state"]
 
 
+async def _unbound_run(world: World) -> str:
+    """A running record that never got its lock digest (the bind skipped), as a hand-written record would be."""
+    result = await world.service.call_verb(
+        "room",
+        world.room,
+        "start_turn_run",
+        OpContext(principal=SYSTEM, op_id=uuid.uuid4().hex),
+        args={"agent": "fake", "started_by": OWNER.actor_id},
+    )
+    return next(c.id for c in result.changed if c.collection == "runs" and c.item is not None)
+
+
+async def test_a_running_run_with_no_lock_digest_is_refused_though_its_lock_is_held(world, runners):
+    """R5-1: the lock is held and the credential is valid and the record says running, so only the missing digest
+    can refuse it. `start` never leaves this state (it mints after the bind); a hand-written record could."""
+    run_id = await _unbound_run(world)
+    held = await world.service.begin_turn("room", world.room, OWNER)
+    token = (await world.credentials.mint(OWNER, room_ref(world), run_id, timedelta(minutes=5))).token
+    runner = make(runners, world, FakeAgent(scripted_reply("x")))
+    assert (await world.runs())[-1]["lock_digest"] is None
+    assert await refusal_of(runner, token, world) is RefusalReason.run_ended
+    await world.service.end_turn("room", world.room, held.token, OWNER)
+
+
+async def _bind(world: World, run_id: str, digest: str) -> None:
+    await world.service.call_verb(
+        "room",
+        world.room,
+        "bind_turn_lock",
+        OpContext(principal=SYSTEM, op_id=uuid.uuid4().hex),
+        collection="runs",
+        item_id=run_id,
+        args={"lock_digest": digest},
+    )
+
+
+async def test_a_run_is_bound_to_its_lock_only_once(world, runners):
+    run_id = await _unbound_run(world)
+    await _bind(world, run_id, "a" * 64)
+    with pytest.raises(GuardFailedError):
+        await _bind(world, run_id, "b" * 64)
+    assert (await world.runs())[-1]["lock_digest"] == "a" * 64
+
+
+async def test_a_finished_run_cannot_be_bound_to_a_lock(world, runners):
+    run_id = await _unbound_run(world)
+    await world.service.call_verb(
+        "room",
+        world.room,
+        "finish_turn_run",
+        OpContext(principal=SYSTEM, op_id=uuid.uuid4().hex),
+        collection="runs",
+        item_id=run_id,
+        args={"status": "failed", "error_code": "x"},
+    )
+    with pytest.raises(GuardFailedError):
+        await _bind(world, run_id, "c" * 64)
+    assert (await world.runs())[-1]["lock_digest"] is None
+
+
 async def test_a_lock_backend_that_hangs_on_the_holder_query_does_not_accept(world, runners):
     hung, lock = hung_world(world)
     captured = {}
