@@ -41,7 +41,13 @@ from agent_kit.port import (
 )
 from agent_kit.turns.events import TurnEnded, TurnEnvelope, TurnEvent, TurnStarted
 from agent_kit.turns.locks import RenewableTurnLock
-from domain_state.errors import DomainError, NotFoundError, TransitionNotAllowedError, TurnInProgressError
+from domain_state.errors import (
+    DomainError,
+    IdempotencyMismatchError,
+    NotFoundError,
+    TransitionNotAllowedError,
+    TurnInProgressError,
+)
 from domain_state.ops import OpContext
 from domain_state.service import DomainService
 from domain_state.turns import Turn
@@ -498,6 +504,13 @@ class TurnRunner:
         if not wrote:
             status, error_code, ended_ref, terminal = "failed", TRANSCRIPT_FAILED, None, None
         written = await self._end_run(turn, status, error_code, ended_ref)
+        if written == "already_ended":
+            # Someone else (a sweep) ended this run first: report that ending, not ours.
+            record = await self._read_run(turn.type_name, turn.aggregate_id, turn.run_id)
+            if record is not None and (record.get("status"), record.get("error_code")) != (status, error_code):
+                status = "completed" if record.get("status") == "completed" else "failed"
+                error_code, ended_ref = record.get("error_code"), record.get("conversation_ref")
+                terminal, relay_error = None, None
         if written == "unrecorded":
             # The turn is over but the record would not say so: another process still sees `running`. Do not
             # tell the client it completed; this process refuses the credential until it expires.
@@ -688,10 +701,30 @@ class TurnRunner:
         except TransitionNotAllowedError:
             logger.info("run %s was already ended elsewhere", run_id)
             return "already_ended"
+        except IdempotencyMismatchError:
+            # A sweep ends a run under the same operation id with its own outcome. If the record is ended, that
+            # is what this is; anything else is a real failure.
+            record = await self._read_run(type_name, aggregate_id, run_id)
+            if record is not None and record.get("status") in ("completed", "failed"):
+                logger.info("run %s was already ended elsewhere (as %s)", run_id, record.get("error_code"))
+                return "already_ended"
+            logger.exception("could not end run %s; it stays running until reclaimed", run_id)
+            return "unrecorded"
         except DomainError:
             logger.exception("could not end run %s; it stays running until reclaimed", run_id)
             return "unrecorded"
         return "recorded"
+
+    async def _read_run(self, type_name: str, aggregate_id: str, run_id: str) -> dict[str, Any] | None:
+        """The run's record, or None if it cannot be read in time."""
+        try:
+            return (await self._run_records(type_name, aggregate_id)).get(run_id)
+        except TimeoutError:
+            logger.error("reading run %s timed out", run_id)
+            return None
+        except DomainError:
+            logger.exception("could not read run %s", run_id)
+            return None
 
     async def _end_run(self, turn: _Turn, status: str, error_code: str | None, ref: str | None) -> EndWrite:
         """Write the end of a turn's own run, retrying once (the operation id makes the retry idempotent)."""
