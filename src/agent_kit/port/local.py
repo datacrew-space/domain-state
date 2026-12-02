@@ -73,9 +73,13 @@ class HmacTurnCredentials:
         token = (signed + b"." + self._sign(signed)).decode("ascii")
         return TurnCredential(token=SecretStr(token), claims=claims)
 
-    async def verify(self, credential: str | SecretStr | None) -> TurnClaims:
+    async def verify(
+        self, credential: str | SecretStr | None, *, aggregate: AggregateRef, run_id: str | None = None
+    ) -> TurnClaims:
         try:
-            return self._verify(credential)
+            claims = self._verify(credential)
+            claims.require(aggregate.type, aggregate.id, run_id)
+            return claims
         except CredentialRefusedError as refusal:
             _log.warning("turn credential refused: %s", refusal.reason.value)
             raise

@@ -27,6 +27,8 @@ class RefusalReason(StrEnum):
     expired = "expired"
     wrong_aggregate = "wrong_aggregate"
     wrong_run = "wrong_run"
+    run_ended = "run_ended"
+    """The run the credential belongs to is not running any more. Raised by the turn module, not by a signer."""
 
 
 class CredentialRefusedError(Exception):
@@ -84,6 +86,11 @@ class TurnCredentials(Protocol):
         """A credential for `principal`'s agent turn `run_id` on `aggregate`, valid for `ttl`."""
         ...
 
-    async def verify(self, credential: str | SecretStr | None) -> TurnClaims:
-        """The claims, or `CredentialRefusedError` with a named reason."""
+    async def verify(
+        self, credential: str | SecretStr | None, *, aggregate: AggregateRef, run_id: str | None = None
+    ) -> TurnClaims:
+        """The claims, or `CredentialRefusedError` with a named reason. Verification is bound to scope: a
+        credential for another aggregate (or, when `run_id` is given, another run) is refused here, so no caller
+        has a check to forget. This checks authenticity, expiry and scope only; whether the run is still running
+        is the turn module's check (`TurnRunner.authenticate`)."""
         ...

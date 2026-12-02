@@ -7,9 +7,9 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic import Field, SecretStr
+from pydantic import Field
 
-from agent_kit.port import ToolCall, ToolDefinition, ToolResult, TurnCredentials
+from agent_kit.port import ToolCall, ToolDefinition, ToolResult, TurnClaims
 from agent_kit.turns import TranscriptItem, TurnRun, register_transcript, register_turn_runs
 from domain_state.definition import Domain
 from domain_state.errors import DomainError
@@ -44,21 +44,16 @@ class NotesSurface:
 
     endpoint = "http://app.test/mcp"
 
-    def __init__(self, service: DomainService, credentials: TurnCredentials) -> None:
+    def __init__(self, service: DomainService) -> None:
         self.service = service
-        self.credentials = credentials
-        self.tokens_seen: list[str] = []
         self.delay = 0.0
 
     def definitions(self, role: str) -> Sequence[ToolDefinition]:
         return [ToolDefinition(name="add_note", description="Add a note", parameters={"type": "object"})]
 
-    async def execute(self, credential: SecretStr, call: ToolCall) -> ToolResult:
-
-        self.tokens_seen.append(credential.get_secret_value())
+    async def execute(self, claims: TurnClaims, call: ToolCall) -> ToolResult:
         if self.delay:
             await asyncio.sleep(self.delay)
-        claims = await self.credentials.verify(credential)
         arguments: dict[str, Any] = call.arguments
         try:
             result = await self.service.create_item(

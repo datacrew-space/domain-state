@@ -30,13 +30,13 @@ def creds(clock: FakeClock) -> HmacTurnCredentials:
 
 async def reason_of(creds: HmacTurnCredentials, token) -> RefusalReason:
     with pytest.raises(CredentialRefusedError) as err:
-        await creds.verify(token)
+        await creds.verify(token, aggregate=AGG)
     return err.value.reason
 
 
 async def test_a_minted_credential_verifies_to_one_user_one_run_one_aggregate(creds):
     minted = await creds.mint(OWNER, AGG, "run-1", timedelta(minutes=5))
-    claims = await creds.verify(minted.token)
+    claims = await creds.verify(minted.token, aggregate=AGG)
     assert (claims.user_id, claims.run_id, claims.aggregate_type, claims.aggregate_id) == (
         OWNER.actor_id,
         "run-1",
@@ -82,13 +82,13 @@ async def test_another_key_cannot_verify(creds, clock):
 async def test_an_expired_credential_is_refused(creds, clock):
     token = (await creds.mint(OWNER, AGG, "run-1", timedelta(minutes=5))).token
     clock.advance(minutes=4)
-    await creds.verify(token)
+    await creds.verify(token, aggregate=AGG)
     clock.advance(minutes=1)
     assert await reason_of(creds, token) is RefusalReason.expired
 
 
 async def test_scope_checks_name_the_aggregate_and_run(creds):
-    claims = await creds.verify((await creds.mint(OWNER, AGG, "run-1", timedelta(minutes=5))).token)
+    claims = await creds.verify((await creds.mint(OWNER, AGG, "run-1", timedelta(minutes=5))).token, aggregate=AGG)
     claims.require("estimate", "agg-1", "run-1")
     with pytest.raises(CredentialRefusedError) as other_aggregate:
         claims.require("estimate", "agg-2")
@@ -107,7 +107,7 @@ async def test_the_token_and_key_never_reach_the_log(creds, caplog):
     minted = await creds.mint(OWNER, AGG, "run-1", timedelta(minutes=5))
     token = minted.token.get_secret_value()
     with caplog.at_level(logging.DEBUG):
-        await creds.verify(token)
+        await creds.verify(token, aggregate=AGG)
         await reason_of(creds, token + "x")
     assert token not in caplog.text and KEY.get_secret_value() not in caplog.text
     assert "bad_signature" in caplog.text
@@ -119,4 +119,15 @@ async def test_the_token_and_key_never_reach_the_log(creds, caplog):
 )
 async def test_any_malformed_token_is_a_refusal_not_an_error(creds, token):
     with pytest.raises(CredentialRefusedError):
-        await creds.verify(token)
+        await creds.verify(token, aggregate=AGG)
+
+
+async def test_verification_is_bound_to_the_aggregate_and_run(creds):
+    token = (await creds.mint(OWNER, AGG, "run-1", timedelta(minutes=5))).token
+    await creds.verify(token, aggregate=AGG, run_id="run-1")
+    with pytest.raises(CredentialRefusedError) as other_aggregate:
+        await creds.verify(token, aggregate=AggregateRef(type="estimate", id="agg-2"))
+    with pytest.raises(CredentialRefusedError) as other_run:
+        await creds.verify(token, aggregate=AGG, run_id="run-2")
+    assert other_aggregate.value.reason is RefusalReason.wrong_aggregate
+    assert other_run.value.reason is RefusalReason.wrong_run

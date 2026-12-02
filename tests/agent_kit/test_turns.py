@@ -17,9 +17,12 @@ from agent_kit.port import (
     AgentEvent,
     AgentRejectedError,
     AgentUnavailableError,
+    AggregateRef,
+    CredentialRefusedError,
     Done,
     ErrorEvent,
     HmacTurnCredentials,
+    RefusalReason,
     ReplyDelta,
     ToolAccess,
     ToolCall,
@@ -77,9 +80,7 @@ class World:
         """A second process: its own service, credentials and surface over the same store and the same lock."""
         service = DomainService(domain, self.store, AllowAllAuthorizer(), clock=self.clock, turn_lock=self.lock)
         credentials = HmacTurnCredentials(KEY, self.clock, agent_id="agent-kit", agent_role="agent:author")
-        return World(
-            service, self.lock, self.clock, credentials, NotesSurface(service, credentials), self.room, self.store
-        )
+        return World(service, self.lock, self.clock, credentials, NotesSurface(service), self.room, self.store)
 
     async def runs(self) -> list[dict]:
         return (await self.service.get("room", self.room, SYSTEM)).aggregate["runs"]
@@ -95,7 +96,7 @@ async def world(request, clock) -> World:
     service = DomainService(domain, store, AllowAllAuthorizer(), clock=clock, turn_lock=lock)
     credentials = HmacTurnCredentials(KEY, clock, agent_id="agent-kit", agent_role="agent:author")
     room = (await service.create("room", {"title": "Planning"}, ctx())).aggregate_id
-    return World(service, lock, clock, credentials, NotesSurface(service, credentials), room, store)
+    return World(service, lock, clock, credentials, NotesSurface(service), room, store)
 
 
 @pytest.fixture
@@ -204,13 +205,13 @@ async def test_a_turn_records_a_run_runs_tools_as_the_agent_and_frees_the_lock(w
 
 async def test_a_remote_agent_gets_the_endpoint_and_a_credential_that_acts_as_the_run(world, runners):
     async def use_harness(tools) -> None:
-        result = await world.surface.execute(
-            tools.credential, ToolCall(call_id="c", name="add_note", arguments={"title": "x"})
-        )
+        claims = await runner.authenticate(tools.credential, aggregate=room_ref(world))
+        result = await world.surface.execute(claims, ToolCall(call_id="c", name="add_note", arguments={"title": "x"}))
         assert not result.is_error
 
     agent = FakeAgent([Callback(use_harness), *scripted_reply("ok")], tool_mode="remote")
-    stream = await start(make(runners, world, agent), world)
+    runner = make(runners, world, agent)
+    stream = await start(runner, world)
     await drain(stream)
 
     assert agent.calls[0].tools.endpoint == world.surface.endpoint
@@ -223,10 +224,15 @@ async def test_the_credential_is_scoped_to_the_run_and_aggregate(world, runners)
     seen = {}
 
     async def inspect(tools) -> None:
-        seen["claims"] = await world.credentials.verify(tools.credential)
+        seen["claims"] = await runner.authenticate(tools.credential, aggregate=room_ref(world))
+        for other in (AggregateRef(type="room", id="elsewhere"), AggregateRef(type="other", id=world.room)):
+            with pytest.raises(CredentialRefusedError) as refused:
+                await runner.authenticate(tools.credential, aggregate=other)
+            assert refused.value.reason is RefusalReason.wrong_aggregate
 
     agent = FakeAgent([Callback(inspect), *scripted_reply("ok")], tool_mode="remote")
-    stream = await start(make(runners, world, agent), world)
+    runner = make(runners, world, agent)
+    stream = await start(runner, world)
     await drain(stream)
     claims = seen["claims"]
     assert (claims.user_id, claims.run_id, claims.aggregate_type, claims.aggregate_id) == (
@@ -553,11 +559,20 @@ async def test_the_terminal_event_arrives_after_the_lock_is_released(world, runn
 
 
 async def test_no_credential_prompt_or_reply_reaches_the_log(world, runners, caplog):
+    tokens: list[str] = []
+    mint = world.credentials.mint
+
+    async def spy(*args, **kwargs):
+        minted = await mint(*args, **kwargs)
+        tokens.append(minted.token.get_secret_value())
+        return minted
+
+    world.credentials.mint = spy
     agent = FakeAgent([CallTool("add_note", {"title": "t"}), *scripted_reply("a distinctive reply")])
     with caplog.at_level(logging.DEBUG):
         await drain(await start(make(runners, world, agent), world, "a distinctive prompt"))
-    assert world.surface.tokens_seen, "the tool ran with a credential"
-    for secret in [*world.surface.tokens_seen, KEY.get_secret_value(), "a distinctive prompt", "a distinctive reply"]:
+    assert tokens and (await world.state())["notes"], "the tool ran with a credential"
+    for secret in [*tokens, KEY.get_secret_value(), "a distinctive prompt", "a distinctive reply"]:
         assert secret not in caplog.text
 
 
@@ -594,7 +609,7 @@ async def test_the_runner_refuses_a_non_system_principal_and_a_remote_agent_with
             world.service,
             agent=FakeAgent([], tool_mode="remote"),
             credentials=world.credentials,
-            tools=NoEndpoint(world.service, world.credentials),
+            tools=NoEndpoint(world.service),
             system_principal=SYSTEM,
         )
 
@@ -604,3 +619,115 @@ async def test_a_closed_runner_starts_nothing(world):
     await runner.aclose()
     with pytest.raises(TurnConfigError):
         await start(runner, world)
+
+
+# --- a credential lives only as long as its run (B1, S4) ---------------------------------------------
+
+
+def room_ref(world: World) -> AggregateRef:
+    return AggregateRef(type="room", id=world.room)
+
+
+async def refusal_of(runner: TurnRunner, token, world: World) -> RefusalReason:
+    with pytest.raises(CredentialRefusedError) as refused:
+        await runner.authenticate(token, aggregate=room_ref(world))
+    return refused.value.reason
+
+
+async def test_a_credential_is_refused_once_its_run_has_ended(world, runners):
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    runner = make(runners, world, FakeAgent([Callback(grab), *scripted_reply("one")], tool_mode="remote"))
+    await ended(await start(runner, world))
+    second = await start(make(runners, world, FakeAgent([Hang()])), world, "again")  # now holds the lock
+
+    assert await refusal_of(runner, captured["token"], world) is RefusalReason.run_ended
+    assert (await world.state())["notes"] == []
+    assert (await world.runs())[-1]["id"] == second.run_id
+
+
+async def test_a_failed_or_stalled_runs_credential_is_refused_at_once(world, runners):
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    runner = make(
+        runners,
+        world,
+        FakeAgent([Callback(grab), Hang()], tool_mode="remote"),
+        heartbeat_limit=timedelta(milliseconds=60),
+    )
+    assert (await ended(await start(runner, world))).error_code == STALLED
+    assert await refusal_of(runner, captured["token"], world) is RefusalReason.run_ended
+
+    # and a dead turn's run, failed by the next start from another process, is refused by that process too
+    dead = world.runner(FakeAgent([Callback(grab), Hang()], tool_mode="remote"))
+    await start(dead, world)
+    await asyncio.sleep(0)
+    await dead.aclose()
+    world.clock.advance(seconds=121)
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("ok")))
+    await ended(await start(other, process))
+    assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+
+
+async def test_a_producer_that_ignores_cancellation_loses_its_credential(world, runners):
+    release = asyncio.Event()
+    seen = {}
+
+    class Stubborn:
+        name = "stubborn"
+        stateful = True
+        tool_mode: Literal["inline", "remote"] = "inline"
+
+        async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
+            yield ReplyDelta(text="a")
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                    seen["tools"] = tools
+                except asyncio.CancelledError:
+                    continue  # swallows the runner's cancellation and carries on
+            yield Done(conversation_ref="c")
+
+    runner = make(
+        runners,
+        world,
+        Stubborn(),
+        heartbeat_limit=timedelta(milliseconds=60),
+        close_deadline=timedelta(milliseconds=20),
+    )
+    result = await ended(await start(runner, world))
+    assert result.error_code == STALLED
+    try:
+        late = await seen["tools"].execute(ToolCall(call_id="1", name="add_note", arguments={"title": "late"}))
+    finally:
+        release.set()
+    assert late.is_error and late.content["error"]["code"] == "credential_refused"
+    assert (await world.state())["notes"] == []
+
+
+async def test_inline_tools_are_refused_once_the_lock_is_lost(world, runners):
+    seen = {}
+
+    class LosesTheLock:
+        name = "loses"
+        stateful = True
+        tool_mode: Literal["inline", "remote"] = "inline"
+
+        async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
+            yield ReplyDelta(text="a")
+            world.lock._held.clear()  # the lease is taken from under the turn, then the agent calls a tool
+            seen["result"] = await tools.execute(ToolCall(call_id="1", name="add_note", arguments={"title": "x"}))
+            yield Done(conversation_ref="c")
+
+    result = await ended(await start(make(runners, world, LosesTheLock()), world))
+    assert result.error_code == LOCK_LOST
+    if "result" in seen:  # on a slow store the turn can end before the call returns; either way nothing was written
+        assert seen["result"].is_error
+    assert (await world.state())["notes"] == []
