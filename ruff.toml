@@ -15,10 +15,13 @@ extend = "ruff-base.toml"
 # agent_kit (new in this branch) logs through the standard library: the organisation's logging package is not a
 # dependency of this repository yet. Drop these lines when it is adopted.
 "src/agent_kit/http/auth.py" = ["TID251"]
+"src/agent_kit/instantiate.py" = ["TID251"]
+"src/agent_kit/templates/**" = ["TID251"]
 "src/agent_kit/http/router.py" = ["TID251"]
 "src/agent_kit/port/local.py" = ["TID251"]
 "src/agent_kit/tools/surface.py" = ["TID251"]
 "src/agent_kit/turns/runner.py" = ["TID251"]
+"tests/agent_kit/test_instantiate.py" = ["TID251"]
 "tests/agent_kit/test_credentials.py" = ["TID251"]
 "tests/agent_kit/test_http_credentials.py" = ["TID251"]
 "tests/agent_kit/test_http_turns.py" = ["TID251"]

@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>App</title>
+<style>
+  :root { color-scheme: light dark; --gap: 12px; }
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 42rem; padding: 16px; }
+  h1 { font-size: 1.25rem; }
+  #status { opacity: .7; font-size: .9rem; }
+  form { display: flex; gap: 8px; margin: var(--gap) 0; }
+  input { flex: 1; padding: 8px; font: inherit; }
+  button { padding: 8px 14px; font: inherit; }
+  #reply { white-space: pre-wrap; border-left: 3px solid currentColor; padding-left: 10px; min-height: 1.5em; }
+  li { margin: 4px 0; }
+  .error { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>Record</h1>
+<p id="status" role="status">Signing in...</p>
+
+<form id="turn-form">
+  <input id="msg" name="msg" autocomplete="off" placeholder="Ask the agent" aria-label="Message to the agent" disabled>
+  <button id="send" type="submit" disabled>Send</button>
+</form>
+
+<h2>Reply</h2>
+<div id="reply" aria-live="polite"></div>
+
+<h2>Entries</h2>
+<ul id="entries"></ul>
+
+<script>
+"use strict";
+// Local sign-in: this page asks the app's own development issuer for a token. A deployment that configures a
+// real identity provider replaces this block with its own sign-in; everything below uses only `token`.
+const SUBJECT = "dev-user";
+const SCOPE = "dev-user@example.test";
+
+const $ = (id) => document.getElementById(id);
+const uuid = () => crypto.randomUUID();
+let token = null;
+let recordId = null;
+
+function setStatus(text, isError = false) {
+  const el = $("status");
+  el.textContent = text;
+  el.classList.toggle("error", isError);
+}
+
+async function api(method, path, body) {
+  const response = await fetch(path, {
+    method,
+    headers: { "Authorization": `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`);
+  return response.json();
+}
+
+async function signIn() {
+  const response = await fetch("/local/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ subject: SUBJECT, scope: SCOPE }),
+  });
+  if (!response.ok) throw new Error(`sign-in failed: ${response.status}`);
+  token = (await response.json()).access_token;
+  return api("GET", "/me");
+}
+
+async function renderEntries() {
+  const view = await api("GET", `/records/${recordId}`);
+  const list = $("entries");
+  list.replaceChildren();
+  for (const entry of view.aggregate.entries) {
+    const li = document.createElement("li");
+    li.textContent = entry.title + (entry.body ? `: ${entry.body}` : "");
+    list.appendChild(li);
+  }
+}
+
+// Server-sent events over fetch, because EventSource cannot send the Authorization header.
+async function* events(path, signal) {
+  const response = await fetch(path, { headers: { "Authorization": `Bearer ${token}` }, signal });
+  if (!response.ok) throw new Error(`stream ${path}: ${response.status}`);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true });
+    let end;
+    while ((end = buffer.indexOf("\n\n")) >= 0) {
+      const block = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      let name = "message";
+      let data = "";
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event: ")) name = line.slice(7);
+        else if (line.startsWith("data: ")) data += line.slice(6);
+      }
+      if (data) yield { name, data: JSON.parse(data) };
+    }
+  }
+}
+
+async function sendTurn(text) {
+  const reply = $("reply");
+  reply.textContent = "";
+  setStatus("The agent is working...");
+  const stop = new AbortController();
+  const stream = events(`/records/${recordId}/turns/events`, stop.signal);
+  // Start reading before the POST, so no event of the turn is missed.
+  const reading = (async () => {
+    for await (const event of stream) {
+      if (event.name === "reply_delta") reply.textContent += event.data.text;
+      else if (event.name === "error") throw new Error(`${event.data.code}: ${event.data.message}`);
+      else if (event.name === "turn_ended") return event.data;
+    }
+    throw new Error("the event stream ended before the turn did");
+  })();
+  try {
+    await api("POST", `/records/${recordId}/turns`, { op_id: uuid(), text });
+    const ended = await reading;
+    await renderEntries();
+    setStatus(`Turn ${ended.status || "ended"}.`);
+  } finally {
+    stop.abort();
+    reading.catch(() => {});
+  }
+}
+
+$("turn-form").addEventListener("submit", async (submit) => {
+  submit.preventDefault();
+  const text = $("msg").value.trim();
+  if (!text) return;
+  $("send").disabled = true;
+  try {
+    await sendTurn(text);
+    $("msg").value = "";
+  } catch (err) {
+    setStatus(String(err.message || err), true);
+  } finally {
+    $("send").disabled = false;
+  }
+});
+
+(async () => {
+  try {
+    const me = await signIn();
+    const created = await api("POST", "/records", { op_id: uuid(), scope_id: me.scope_id, data: { title: "My record" } });
+    recordId = created.aggregate_id;
+    await renderEntries();
+    $("msg").disabled = false;
+    $("send").disabled = false;
+    setStatus(`Signed in as ${me.actor_id}. Ready.`);
+  } catch (err) {
+    setStatus(String(err.message || err), true);
+  }
+})();
+</script>
+</body>
+</html>

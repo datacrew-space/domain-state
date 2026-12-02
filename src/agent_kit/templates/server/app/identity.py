@@ -1,0 +1,165 @@
+"""Who is calling: the identity port, and what the app builds on it.
+
+The port is `IdentityProvider.authenticate(token) -> Identity`. Everything else here (the bearer dependency, the
+scope authorizer, the loader) knows nothing about how a token is checked, so a provider is one small module:
+`identity_local.py` (a built-in issuer for development and tests) and `identity_dcauth.py` (the optional extra).
+Providers are entry points of the group `app.identity` and `APP_AUTH` names one; no module here imports a
+provider or an auth library.
+"""
+
+from __future__ import annotations
+
+import logging
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from importlib.metadata import EntryPoint, entry_points
+
+from domain_state.ports import AggregateMeta
+from domain_state.types import ActorKind, Principal
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from app.domain import AGENT, OWNER
+from app.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+ENTRY_POINT_GROUP = "app.identity"
+
+
+@dataclass(frozen=True)
+class Identity:
+    """What a verified token says about its holder."""
+
+    actor_id: str
+    """A stable id for the principal, never an email address (it is what writes are attributed to)."""
+    scope: str
+    """The tenancy: a person and the agent credentials made for them share one scope and see the same records."""
+    agent: bool = False
+    """True for a service or agent credential, false for a person."""
+
+
+class IdentityRejectedError(Exception):
+    """The token failed verification: a 401."""
+
+
+class IdentityUnavailableError(Exception):
+    """The provider could not decide (its key set could not be fetched): a 503, not a verdict on the token."""
+
+
+class IdentityConfigError(ValueError):
+    """`APP_AUTH` or the provider's settings cannot build a provider. Never carries a setting's value."""
+
+
+class IdentityProvider(ABC):
+    """The identity port. Blocking is allowed: the dependency runs it off the event loop."""
+
+    @abstractmethod
+    def authenticate(self, token: str) -> Identity:
+        """The identity `token` proves, or `IdentityRejectedError` / `IdentityUnavailableError`."""
+
+    def routes(self) -> APIRouter | None:
+        """Extra routes the provider needs (the local issuer's token route), or None."""
+        return None
+
+
+ProviderBuilder = Callable[[Settings], IdentityProvider]
+
+
+def available_providers() -> dict[str, EntryPoint]:
+    return {entry.name: entry for entry in entry_points(group=ENTRY_POINT_GROUP)}
+
+
+def load_identity(settings: Settings) -> IdentityProvider:
+    """Build the provider `settings.auth` names. An unknown name, or a provider whose extra is not installed, is
+    an `IdentityConfigError` that says what to do."""
+    providers = available_providers()
+    if settings.auth not in providers:
+        raise IdentityConfigError(f"no identity provider named {settings.auth!r}; installed: {sorted(providers)}")
+    try:
+        build: ProviderBuilder = providers[settings.auth].load()
+    except ImportError as err:
+        raise IdentityConfigError(
+            f"the identity provider {settings.auth!r} needs a package that is not installed ({err.name}); "
+            f"install the extra of the same name, or set APP_AUTH to one of {sorted(providers)}"
+        ) from err
+    return build(settings)
+
+
+def scope_for(identity: Identity) -> str:
+    """The scope an identity acts in. This and `role_for` are where the app decides tenancy and roles."""
+    return identity.scope
+
+
+def role_for(identity: Identity) -> str:
+    return AGENT if identity.agent else OWNER
+
+
+class IdentityDirectory:
+    """Remembers the scope of every actor this process has authenticated, because the authorizer is handed only a
+    `Principal`. The bearer dependency fills it, and always runs before any authorization in the same request."""
+
+    def __init__(self) -> None:
+        self._scope_by_actor: dict[str, str] = {}
+
+    def remember(self, actor_id: str, scope: str) -> None:
+        self._scope_by_actor[actor_id] = scope
+
+    def scope_of(self, actor_id: str) -> str | None:
+        return self._scope_by_actor.get(actor_id)
+
+
+class ScopeAuthorizer:
+    """An aggregate belongs to one scope; a caller sees and writes only aggregates of its own (anything else is a
+    404). Two principals skip the scope check because the app itself built them: the runner's system principal,
+    and the agent of a running turn (`agent_run_id` is set only from a verified turn credential, which is bound to
+    one aggregate the starting person could already write)."""
+
+    def __init__(self, directory: IdentityDirectory) -> None:
+        self._directory = directory
+
+    async def can_read(self, principal: Principal, meta: AggregateMeta) -> bool:
+        if principal.actor_kind is ActorKind.system or principal.agent_run_id is not None:
+            return True
+        return meta.scope_id is not None and meta.scope_id == self._directory.scope_of(principal.actor_id)
+
+    async def can_write(self, principal: Principal, meta: AggregateMeta) -> bool:
+        return await self.can_read(principal, meta)
+
+
+_bearer = HTTPBearer(auto_error=False, description="A token from the configured identity provider")
+_credentials = Depends(_bearer)
+
+
+def principal_dependency(provider: IdentityProvider, directory: IdentityDirectory):
+    """The FastAPI dependency domain-state wants: bearer token in, `Principal` out. Declared with `HTTPBearer` so
+    the OpenAPI description states how callers authenticate."""
+
+    async def resolve(credentials: HTTPAuthorizationCredentials | None = _credentials) -> Principal:
+        if credentials is None or not credentials.credentials:
+            raise HTTPException(status_code=401, detail="missing bearer token", headers={"WWW-Authenticate": "Bearer"})
+        try:
+            identity = await run_in_threadpool(provider.authenticate, credentials.credentials)
+        except IdentityRejectedError as err:
+            raise HTTPException(
+                status_code=401, detail="invalid or unauthorised token", headers={"WWW-Authenticate": "Bearer"}
+            ) from err
+        except IdentityUnavailableError as err:
+            logger.warning("identity provider unavailable")
+            raise HTTPException(status_code=503, detail="sign-in is unavailable") from err
+        directory.remember(identity.actor_id, scope_for(identity))
+        return Principal(
+            actor_id=identity.actor_id,
+            actor_kind=ActorKind.agent if identity.agent else ActorKind.human,
+            role=role_for(identity),
+            ai_assisted=identity.agent,
+        )
+
+    return resolve
+
+
+def whoami(identity_scope: Mapping[str, str]) -> dict[str, str]:
+    """The body of `GET /me`."""
+    return dict(identity_scope)
