@@ -6,12 +6,10 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal
 
 import pytest
-from pydantic import SecretStr
 
 from agent_kit.port import (
     AgentErrorCode,
@@ -38,7 +36,6 @@ from agent_kit.turns import (
     RenewableInMemoryTurnLock,
     TranscriptNotConfiguredError,
     TurnAbandonedError,
-    TurnConfig,
     TurnConfigError,
     TurnEnded,
     TurnRunner,
@@ -48,72 +45,12 @@ from domain_state.errors import DomainError, GuardFailedError, NotFoundError, Tu
 from domain_state.ops import OpContext
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
-from domain_state.stores.memory import InMemoryStore
-from domain_state.stores.sqlite import SqliteStore
 from domain_state.turns import InMemoryTurnLock
 from tests.agent_kit.turn_domain import SYSTEM, NotesSurface, domain
-from tests.conftest import AGENT, OWNER, FakeClock, ctx
+from tests.agent_kit.worlds import KEY, World, make
+from tests.conftest import AGENT, OWNER
 
-KEY = SecretStr("t" * 40)
 TIMEOUT = 5
-
-
-@dataclass
-class World:
-    service: DomainService
-    lock: RenewableInMemoryTurnLock
-    clock: FakeClock
-    credentials: HmacTurnCredentials
-    surface: NotesSurface
-    room: str
-    store: InMemoryStore | SqliteStore
-
-    def runner(self, agent, **config) -> TurnRunner:
-        return TurnRunner(
-            self.service,
-            agent=agent,
-            credentials=self.credentials,
-            tools=self.surface,
-            system_principal=SYSTEM,
-            config=TurnConfig(**config),
-        )
-
-    def fresh_process(self) -> World:
-        """A second process: its own service, credentials and surface over the same store and the same lock."""
-        service = DomainService(domain, self.store, AllowAllAuthorizer(), clock=self.clock, turn_lock=self.lock)
-        credentials = HmacTurnCredentials(KEY, self.clock, agent_id="agent-kit", agent_role="agent:author")
-        return World(service, self.lock, self.clock, credentials, NotesSurface(service), self.room, self.store)
-
-    async def runs(self) -> list[dict]:
-        return (await self.service.get("room", self.room, SYSTEM)).aggregate["runs"]
-
-    async def state(self) -> dict:
-        return (await self.service.get("room", self.room, SYSTEM)).aggregate
-
-
-@pytest.fixture(params=["memory", "sqlite"])
-async def world(request, clock) -> World:
-    store = InMemoryStore() if request.param == "memory" else SqliteStore(":memory:")
-    lock = RenewableInMemoryTurnLock()
-    service = DomainService(domain, store, AllowAllAuthorizer(), clock=clock, turn_lock=lock)
-    credentials = HmacTurnCredentials(KEY, clock, agent_id="agent-kit", agent_role="agent:author")
-    room = (await service.create("room", {"title": "Planning"}, ctx())).aggregate_id
-    return World(service, lock, clock, credentials, NotesSurface(service), room, store)
-
-
-@pytest.fixture
-async def runners():
-    """Runners made by a test are closed with it, so no turn outlives its test."""
-    made: list[TurnRunner] = []
-    yield made
-    for runner in made:
-        await runner.aclose()
-
-
-def make(runners: list[TurnRunner], world: World, agent, **config) -> TurnRunner:
-    runner = world.runner(agent, **config)
-    runners.append(runner)
-    return runner
 
 
 async def drain(stream: TurnStream) -> list:
