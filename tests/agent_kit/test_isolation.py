@@ -24,7 +24,4 @@ def test_the_port_the_runner_and_the_test_kit_load_no_web_framework():
 
 
 def test_the_http_and_tool_layers_are_what_load_the_web_stack():
-    _run(
-        "import sys, agent_kit.http, agent_kit.tools;"
-        "assert 'fastapi' in sys.modules and 'httpx' in sys.modules"
-    )
+    _run("import sys, agent_kit.http, agent_kit.tools;assert 'fastapi' in sys.modules and 'httpx' in sys.modules")
