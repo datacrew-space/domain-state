@@ -11,6 +11,8 @@
 
 ### Added
 
+- `agent_kit.plugins`: the inline `openai_compatible` agent plugin (#46) and `load_agent`, which builds the plugin named in
+  configuration from the `agent_kit.agents` entry-point group. See `docs/agent-kit/contract.md` section 9.
 - `AggregateType.outline_extras(model)` (#27, R26): an `Outline` subclass plus a function `(state) -> dict` that adds
   typed fields to a type's outline, folded from the same load so one `version` covers them. The generated
   `outline` route and OpenAPI document use the declared model. `OutlineExtrasError` for a model that is not an
