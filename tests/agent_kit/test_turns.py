@@ -1046,10 +1046,10 @@ async def test_other_processes_refuse_the_credential_while_a_stubborn_producer_i
     process = world.fresh_process()
     other = make(runners, process, FakeAgent(scripted_reply("x")))
     deadline = asyncio.get_running_loop().time() + 1
-    while [r["status"] for r in await world.runs()] == ["running"]:
-        assert asyncio.get_running_loop().time() < deadline, "the record was not failed before close_deadline"
-        await asyncio.sleep(0.01)
     try:
+        while [r["status"] for r in await world.runs()] == ["running"]:
+            assert asyncio.get_running_loop().time() < deadline, "the record was not failed before close_deadline"
+            await asyncio.sleep(0.01)
         assert not stream._finished.is_set(), "the runner is still waiting for the producer"
         assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
     finally:
