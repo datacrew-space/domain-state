@@ -243,6 +243,22 @@ A person who cannot read the aggregate gets 404 before streaming and no subscrip
 - Letta, Claude Code and Hermes plugin specifics, MCP serialisation, the template layout and the instantiate command: later layers.
 - Credential refresh for turns longer than `credential_ttl`; a persistent index of active turns for fleet-wide `reclaim_stalled`; user-initiated cancel. Each is deferred, not forbidden.
 
+## 9. Plugin: `openai_compatible` (inline, stateless; `agent_kit.plugins`)
+
+A full turn against any OpenAI-compatible chat-completions endpoint (`POST {base_url}/chat/completions`, `stream: true`). `name="openai_compatible"`, `stateful=False`, `tool_mode="inline"`. It needs `httpx` (the `agent-kit` extra); no other dependency.
+
+**Selection and discovery.** A plugin is an entry point in the group `agent_kit.agents`: a function `build(settings: Mapping) -> Agent`. `agent_kit.plugins.load_agent(settings)` builds the one `settings["plugin"]` names and passes it the other settings, so configuration chooses the agent and the app imports no plugin module. An unknown name raises `UnknownAgentError` (listing the installed ones); two packages claiming one name raise `AgentConfigError`; a settings error names the field and its error type, never the value. Settings for this plugin: `base_url`, `model` (required), `api_key` (optional), `system_prompt`, `connect_deadline` (30 s), `idle_deadline` (300 s), `max_tool_rounds` (12).
+
+**The loop.** The opening request holds the optional system prompt, the transcript the turn module passes (a stateless plugin gets it; the turn module resends the stored transcript on every turn after the first), and the turn's input through `render_input`. The plugin offers `InlineTools.definitions` as function tools and relays reply text as `ReplyDelta`. For each tool call in a response it emits `tool_started`, runs `InlineTools.execute` (in the order the endpoint gave, one at a time), emits `tool_finished`, and sends every result back in the next request. Arguments that are not a JSON object are an `is_error` result (`invalid_arguments`) and never reach the executor. More than `max_tool_rounds` requests in a turn end it with `tool_loop_exceeded`. `Done.conversation_ref` is the ref passed in, else a new `conv-<hex>`.
+
+**The credential.** The plugin holds none. It receives definitions and an executor, and given `RemoteTools` it raises `InlineToolsRequiredError` before any request rather than forward a credential. The only secret it sends is the endpoint's own `api_key`, as one bearer header.
+
+**Deadlines.** Every request carries them: `connect_deadline` bounds sending the request and receiving the response head, and `idle_deadline` bounds the silence between two stream chunks (both as httpx timeouts and as explicit asyncio timeouts, so a transport that ignores one is still bounded). There is no clock on the whole turn. A hung endpoint ends the turn: as `turn_stalled` when the runner's `heartbeat_limit` is the shorter, which is the intended wiring (set `idle_deadline` above it), else as `agent_unavailable` when `idle_deadline` passes.
+
+**Errors** (never carrying a prompt, reply or key): 404 with `error.code` `conversation_not_found` is `conversation_not_found` (observed, unverified against a real endpoint: it is the convention this plugin and its fake use); 408, 425, 429, 5xx, a transport failure, a timeout and a stream that ends before a `finish_reason` are `agent_unavailable`; other 4xx are `agent_rejected`; a stream the plugin cannot parse, or a reply cut off in a tool call, is `agent_failed`.
+
+**Manual acceptance (not CI).** Nothing in the test suite calls a real endpoint. Before relying on an endpoint, run one turn by hand: build the agent with `load_agent({"plugin": "openai_compatible", "base_url": ..., "model": ..., "api_key": ...})` (take the key from your own secret store, not a file in the repository), start a turn on a scratch aggregate through the app, and check that (1) the reply streams, (2) a prompt that needs two tool calls ends `completed` and the writes read back through `GET` on the aggregate, (3) a second turn on the same conversation shows the earlier exchange in the model's answer, and (4) the endpoint's request log, if it keeps one, holds no `ak1.` token. Record the endpoint, model and date in the pull request or issue that adopts it.
+
 ## Addendum (2026-12-02)
 
 Departures from `docs/spec.md` made while building the baseline, recorded here and not in the spec:
