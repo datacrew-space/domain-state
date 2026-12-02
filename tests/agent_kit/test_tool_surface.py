@@ -178,7 +178,65 @@ async def test_path_arguments_address_an_item(rig):
 
 async def _item_path_is_escaped(rig: Rig, claims: TurnClaims) -> bool:
     result = await rig.surface.execute(claims, call("chat_get_notes", "c-3", item_id="../../x"))
-    return result.is_error and result.content["error"]["code"] == "not_found"
+    return result.is_error and result.content["error"]["code"] == "invalid_arguments"
+
+
+BAD_PATH_VALUES = [
+    "",
+    ".",
+    "..",
+    "/",
+    "\\",
+    "a/b",
+    r"a\b",
+    "../../x",
+    "x/move",
+    "%2e%2e",
+    "%2E%2E",
+    "%2e",
+    "%2f",
+    "%2F",
+    "..%2f",
+    "%5c",
+    "%252e%252e",
+    "%252F",
+]
+
+
+@pytest.mark.parametrize("value", BAD_PATH_VALUES)
+async def test_a_path_argument_that_could_name_another_route_is_refused_before_any_request(rig, value):
+    """B2: `..` was collapsed by the HTTP client, so `chat_update_notes` with item_id `..` became a PATCH of the
+    room itself, a different operation than the tool chosen. Every path argument is one plain path segment."""
+    rig = rig()
+    claims = await rig.claims()
+    version = (await rig.world.service.get("room", rig.world.room, SYSTEM)).version
+    for name, arguments in (
+        ("chat_update_notes", {"patch": {"title": "HIJACK"}, "base_version": version}),
+        ("chat_get_notes", {}),
+    ):
+        result = await rig.surface.execute(claims, call(name, item_id=value, **arguments))
+        assert result.is_error, (name, result.content)
+        assert result.content["error"]["code"] == "invalid_arguments", (name, result.content)
+    assert (await rig.world.state())["title"] == "Planning"
+
+
+async def test_an_aggregate_id_that_could_name_another_route_is_refused_too(rig):
+    rig = rig()
+    claims = (await rig.claims()).model_copy(update={"aggregate_id": ".."})
+    result = await rig.surface.execute(claims, call("chat_create_notes", data={"title": "x"}))
+    assert result.is_error
+    assert result.content["error"]["code"] == "invalid_arguments"
+    assert (await rig.world.state())["notes"] == []
+
+
+async def test_a_plain_id_still_reaches_its_own_route(rig):
+    rig = rig()
+    claims = await rig.claims()
+    created = await rig.surface.execute(claims, call("chat_create_notes", "c-1", data={"title": "x"}))
+    [note] = (await rig.world.state())["notes"]
+    got = await rig.surface.execute(claims, call("chat_get_notes", "c-2", item_id=note["id"]))
+    assert not got.is_error, got.content
+    assert not created.is_error
 
 
 @pytest.mark.parametrize(

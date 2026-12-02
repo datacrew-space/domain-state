@@ -15,7 +15,7 @@ import logging
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from fastapi import FastAPI
@@ -28,6 +28,35 @@ from domain_state.definition import Domain
 logger = logging.getLogger(__name__)
 
 BASE_URL = "http://agent-kit.invalid"
+
+
+class _UnsafePathError(ValueError):
+    """A path argument that is not one plain path segment, so it could name another route."""
+
+
+def _segment(name: str, value: object) -> str:
+    """`value` as one path segment, or `_UnsafePathError`. Empty, `.`, `..`, a slash and a backslash are refused in the raw
+    value and in every percent-decoded form of it (an HTTP client collapses dot segments, and the ASGI server
+    decodes `%2F`), so the request can only reach the tool's own route."""
+    text = str(value)
+    seen = text
+    for _ in range(4):
+        if seen in ("", ".", "..") or "/" in seen or "\\" in seen:
+            raise _UnsafePathError(f"argument {name!r} must be a single plain path segment")
+        decoded = unquote(seen)
+        if decoded == seen:
+            return text
+        seen = decoded
+    raise _UnsafePathError(f"argument {name!r} is over-encoded")
+
+
+def _matches_template(template: str, raw_path: str) -> bool:
+    """Whether `raw_path` has the shape of the route `template`: same segment count, literals equal, every
+    placeholder one non-empty segment."""
+    want, got = template.split("/"), raw_path.split("/")
+    if len(want) != len(got):
+        return False
+    return all((w.startswith("{") and w.endswith("}") and g != "") or w == g for w, g in zip(want, got, strict=True))
 
 
 def _error(code: str, message: str, **extra: Any) -> ToolResult:
@@ -70,7 +99,10 @@ class AppToolSurface:
         problem = self._check(tool, call.arguments)
         if problem is not None:
             return _error("invalid_arguments", problem, tool=call.name)
-        request = self._request(tool, claims, call)
+        try:
+            request = self._request(tool, claims, call)
+        except _UnsafePathError as exc:
+            return _error("invalid_arguments", str(exc), tool=call.name)
         try:
             async with asyncio.timeout(self.timeout.total_seconds()):
                 response = await self._send(claims, request)
@@ -93,16 +125,20 @@ class AppToolSurface:
 
     @staticmethod
     def _request(tool: DerivedTool, claims: TurnClaims, call: ToolCall) -> httpx.Request:
-        path = tool.path.replace(f"{{{AGGREGATE_ID}}}", quote(claims.aggregate_id, safe=""))
+        path = tool.path.replace(f"{{{AGGREGATE_ID}}}", quote(_segment(AGGREGATE_ID, claims.aggregate_id), safe=""))
         for argument in tool.path_arguments:
-            path = path.replace(f"{{{argument}}}", quote(str(call.arguments[argument]), safe=""))
+            path = path.replace(f"{{{argument}}}", quote(_segment(argument, call.arguments[argument]), safe=""))
         params = {a: call.arguments[a] for a in tool.query_arguments if a in call.arguments}
         headers: dict[str, str] = {}
         body: dict[str, Any] | None = None
         if tool.write:
             headers["Idempotency-Key"] = f"{claims.run_id}:{call.call_id}"
             body = {a: call.arguments[a] for a in tool.body_arguments if a in call.arguments}
-        return httpx.Request(tool.method, BASE_URL + path, params=params, headers=headers, json=body)
+        request = httpx.Request(tool.method, BASE_URL + path, params=params, headers=headers, json=body)
+        if not _matches_template(tool.path, request.url.raw_path.decode().split("?")[0]):
+            logger.error("tool %s built a path that is not its route", tool.definition.name)
+            raise _UnsafePathError("the arguments do not form this tool's route")
+        return request
 
     async def _send(self, claims: TurnClaims, request: httpx.Request) -> httpx.Response:
         assert self._app is not None
