@@ -388,7 +388,7 @@ async def test_a_reconnect_with_since_version_gets_exactly_the_frames_it_missed(
         got = await again.collect(len(expected))
         assert [(e.event, e.id, e.data) for e in got] == [(e.event, e.id, e.data) for e in expected]
         with pytest.raises(TimeoutError):
-            await again.next(timeout=0.2)  # nothing missing, nothing repeated
+            await again.next(within=0.2)  # nothing missing, nothing repeated
 
 
 async def test_last_event_id_resumes_the_same_way_and_since_version_wins(build):
@@ -412,7 +412,7 @@ async def test_a_reconnect_at_the_current_version_gets_nothing_until_something_c
     last = frames(events)[-1].id
     async with h.stream(query=f"since_version={last}") as stream:
         with pytest.raises(TimeoutError):
-            await stream.next(timeout=0.2)
+            await stream.next(within=0.2)
 
 
 async def test_a_delete_in_the_missed_range_arrives_as_a_full_view(build):

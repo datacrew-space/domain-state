@@ -37,7 +37,7 @@ class Held:
 
     async def arrivals(self, count: int) -> None:
         async def wait() -> None:
-            while len(self.tools) < count:
+            while len(self.tools) < count:  # noqa: ASYNC110 - no event to wait on
                 await asyncio.sleep(0.005)
 
         await asyncio.wait_for(wait(), TIMEOUT)
@@ -66,7 +66,7 @@ class Setup:
 
     async def wait_for_end(self) -> None:
         async def wait() -> None:
-            while (await self.world.runs())[0]["status"] == "running":
+            while (await self.world.runs())[0]["status"] == "running":  # noqa: ASYNC110 - polls the store
                 await asyncio.sleep(0.005)
 
         self.held.gate.set()

@@ -1,6 +1,6 @@
-"""Citations (R29-R32, R6d, design D13): items that make claims about sources carry quoted citations to mdrag
-Documents; the quotation is checked against the source; a source still ingesting defers the item instead of
-dropping or rejecting it; recorded citations are mirrored to mdrag through the outbox.
+"""Citations (R29-R32, R6d, design D13): items that make claims about sources carry quoted citations to Documents in a
+knowledge base; the quotation is checked against the source; a source still ingesting defers the item instead of
+dropping or rejecting it; recorded citations are mirrored to that knowledge base through the outbox.
 
 How a domain uses it (see tests/test_citations.py for a whole domain):
 
@@ -8,9 +8,9 @@ How a domain uses it (see tests/test_citations.py for a whole domain):
 - `aggregate_type.item_hook(quotation_in_source(resolver, collection=...))` to check quotes and defer;
 - `aggregate_type.outbox_producer(citation_mirror(collection))` plus an outbox handler for
   `CITATION_MIRROR_TOPIC` on the service, to mirror recorded citations as Annotations;
-- the host calls `DomainService.complete_pending(...)` when mdrag reports a Document finished ingesting.
+- the host calls `DomainService.complete_pending(...)` when the knowledge base reports a Document finished ingesting.
 
-The mdrag adapter for `SourceResolver` is the `domain-state[mdrag]` extra (`domain_state.mdrag`); `FakeSourceResolver` stands in for tests and for
+The adapter for `SourceResolver` is the optional `domain-state[mdrag]` extra (`domain_state.mdrag`); `FakeSourceResolver` stands in for tests and for
 downstream domains' tests.
 """
 
@@ -34,7 +34,7 @@ QUOTATION_GUARD = "quotation_not_in_source"
 
 
 class Citation(BaseModel):
-    """mdrag `Annotation_Support` as a value object (R29). `document_id` is the Document's Mongo `_id` (R30c:
+    """A knowledge-base `Annotation_Support` as a value object (R29). `document_id` is the Document's Mongo `_id` (R30c:
     never called `document_uid`). `content_hash` is set by the server when the quotation is checked."""
 
     model_config = ConfigDict(extra="forbid")
@@ -95,8 +95,8 @@ _SOURCE_RESULT: TypeAdapter[ResolvedSource | Pending | NotFound] = TypeAdapter(S
 
 @runtime_checkable
 class SourceResolver(Protocol):
-    """Looks a cited Document up in mdrag: its text and content hash, still ingesting, or unknown. `ctx` is the
-    request's `OpContext`: the lookup is made as that caller (mdrag#1639, R23), so an adapter derives the
+    """Looks a cited Document up in the knowledge base: its text and content hash, still ingesting, or unknown. `ctx` is the
+    request's `OpContext`: the lookup is made as that caller (R23), so an adapter derives the
     credential from `ctx.principal` per call and holds none of its own."""
 
     async def resolve(
@@ -188,9 +188,9 @@ class QuotationInSource:
             ids = ", ".join(missing)
             if not completing:
                 raise RefBrokenError(
-                    f"cited document {ids} is not in the mdrag collection",
+                    f"cited document {ids} is not in the knowledge-base collection",
                     field=self.field,
-                    hint="Cite only ingested sources: save the source to mdrag first. "
+                    hint="Cite only ingested sources: save the source to the knowledge base first. "
                     "A source that is still ingesting is accepted and the item is kept pending.",
                 )
             # Documented choice (design, Extension decisions): never drop, never fail the completion call; the
@@ -244,7 +244,7 @@ def quotation_in_source(
 def citation_mirror(collection: str, *, field: str = "citations") -> OutboxProducer:
     """An outbox producer (R32): for each item of `collection` whose citations became `recorded` or changed in a
     commit, one `CITATION_MIRROR_TOPIC` message per citation, keyed `{aggregate_id}:{item_id}:{citation_id}` (see
-    `citation_id`; order never matters) so the mdrag mirror upserts idempotently. A citation that was mirrored and
+    `citation_id`; order never matters) so the mirror upserts idempotently. A citation that was mirrored and
     is no longer on the item gets an `action: "withdraw"` message under its old key. Pending items are not mirrored
     until they complete."""
 
