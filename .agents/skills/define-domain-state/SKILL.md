@@ -10,16 +10,16 @@ metadata:
 
 Role: **chain step**, after `grill-with-docs` and before `to-spec` or
 `create-plan`. It turns the nouns of a settled workflow into the one authored
-definition that the [domain-state](https://github.com/jaewilson07/domain-state) repo generates everything else from (spec R8).
+definition that the [domain-state](https://github.com/datacrew-space/domain-state) repo generates everything else from (spec R8).
 Brownfield code that already exists goes to `conform-to-domain-state` first.
 
 ## Prerequisites
 
 - `grill-with-docs` has run, so CONTEXT.md holds the workflow's vocabulary.
-- Read [domain-state: docs/spec.md](https://github.com/jaewilson07/domain-state/blob/main/docs/spec.md) (normative, R-numbered) and
+- Read [domain-state: docs/spec.md](https://github.com/datacrew-space/domain-state/blob/main/docs/spec.md) (normative, R-numbered) and
   `docs/pattern.md` (the why).
-- Read [domain-state: examples/estimate_domain.py](https://github.com/jaewilson07/domain-state/blob/main/examples/estimate_domain.py) if present, as the
-  worked definition, and [domain-state: docs/design.md](https://github.com/jaewilson07/domain-state/blob/main/docs/design.md) for the module
+- Read [domain-state: examples/estimate_domain.py](https://github.com/datacrew-space/domain-state/blob/main/examples/estimate_domain.py) if present, as the
+  worked definition, and [domain-state: docs/design.md](https://github.com/datacrew-space/domain-state/blob/main/docs/design.md) for the module
   map (`definition.py`, `fields.py`, `model.py`).
 - `agent-backed-app` for where judgement lives (rules 3 and 6). Read it if the
   domain has an agent.
@@ -60,7 +60,7 @@ through it rather than from memory.
 
 | Output | Where | Notes |
 |---|---|---|
-| Domain definition module | the owning repo's API package, shaped like [domain-state: examples/estimate_domain.py](https://github.com/jaewilson07/domain-state/blob/main/examples/estimate_domain.py) | Models plus operation declarations. Ownership follows ADR-059 |
+| Domain definition module | the owning repo's API package, shaped like [domain-state: examples/estimate_domain.py](https://github.com/datacrew-space/domain-state/blob/main/examples/estimate_domain.py) | Models plus operation declarations. Ownership follows ADR-059 |
 | ADR stub | `.agents/adrs/ADR-NNN-<slug>.md` in the owning repo, next free number, house format as in `~/GitHub/infra-baseline/.agents/adrs/ADR-059-*.md` | One topic. Status `Proposed`. Record only if the ADR test passes (`grill-with-docs` ADR-FORMAT.md) |
 | CONTEXT.md terms | root `CONTEXT.md`, or the owning repo's | Use "domain state" and "domain object". **Artifact** keeps its fixed meaning (read-only generated content), so never name a domain object an artifact |
 
