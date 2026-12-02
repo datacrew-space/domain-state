@@ -35,6 +35,20 @@ class Slow:
     gap: float
 
 
+@dataclass(frozen=True)
+class Raw:
+    """A response step: stream these exact byte parts with `gap` seconds between them. With `then_repeat`, send that
+    part forever after them (an endpoint, or a proxy in front of one, that only ever sends comment lines)."""
+
+    parts: Sequence[bytes]
+    gap: float = 0.0
+    then_repeat: bytes | None = None
+    hang_after: bool = False
+
+
+COMMENT = b": still working\n\n"
+
+
 def sse(payload: dict[str, Any] | str) -> bytes:
     return b"data: " + (payload if isinstance(payload, str) else json.dumps(payload)).encode() + b"\n\n"
 
@@ -63,15 +77,21 @@ def tool_chunks(*calls: tuple[str, str, dict[str, Any]], split: int = 3) -> list
 
 
 class _Body(httpx.AsyncByteStream):
-    def __init__(self, parts: Sequence[bytes], *, hang_after: bool = False, gap: float = 0.0) -> None:
+    def __init__(
+        self, parts: Sequence[bytes], *, hang_after: bool = False, gap: float = 0.0, repeat: bytes | None = None
+    ) -> None:
         self.parts = list(parts)
         self.hang_after = hang_after
         self.gap = gap
+        self.repeat = repeat
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for part in self.parts:
             yield part
+            await asyncio.sleep(self.gap)
+        while self.repeat is not None:
+            yield self.repeat
             await asyncio.sleep(self.gap)
         if self.hang_after:
             await asyncio.Event().wait()
@@ -104,6 +124,8 @@ class FakeEndpoint:
             return step
         if isinstance(step, Stall):
             body = _Body([sse(c) for c in step.chunks], hang_after=True)
+        elif isinstance(step, Raw):
+            body = _Body(step.parts, gap=step.gap, repeat=step.then_repeat, hang_after=step.hang_after)
         elif isinstance(step, Slow):
             body = _Body([*(sse(c) for c in step.chunks), sse("[DONE]")], gap=step.gap)
         else:

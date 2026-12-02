@@ -9,10 +9,14 @@ The endpoint is stateless, so the plugin is too (`stateful = False`): the turn m
 The only secret this module holds is the endpoint's own API key, which it sends in one header and nowhere else.
 
 Deadlines. Every call carries one: the wait for the response to begin (`connect_deadline`) and the silence
-between two chunks of the stream (`idle_deadline`). There is no clock on the whole turn, so a long reply that keeps
-streaming is never cut. An endpoint that accepts the request and then goes quiet ends the turn: as a named error
-after `idle_deadline`, or as a stalled turn sooner when the runner's `heartbeat_limit` is shorter, which is the
-usual wiring.
+between two data chunks of the stream (`idle_deadline`). There is no clock on the whole turn, so a stream that keeps
+producing is never cut. Reply text is a sign of life to the runner; so is a `Keepalive`, which the plugin sends,
+at most every `keepalive_interval`, while data chunks with no reply text arrive (a tool call in fragments, reasoning,
+usage) and while SSE comment lines arrive. Comment lines show the connection is open, not that the model is
+producing, so they keep the runner's heartbeat alive but do not reset `idle_deadline`: an endpoint that only ever
+sends comments ends as a named error after `idle_deadline`. An endpoint that accepts the request and then goes
+quiet ends the turn: as a named error after `idle_deadline`, or as a stalled turn sooner when the runner's
+`heartbeat_limit` is shorter, which is the usual wiring.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from agent_kit.port import (
     Done,
     ErrorEvent,
     InlineTools,
+    Keepalive,
     ReplyDelta,
     ToolAccess,
     ToolCall,
@@ -68,6 +73,9 @@ class OpenAICompatibleConfig(BaseModel):
     """Seconds to send the request and receive the response head."""
     idle_deadline: float = Field(default=300.0, gt=0)
     """Seconds of silence from the endpoint, while connecting or between stream chunks, before giving up."""
+    keepalive_interval: float = Field(default=5.0, gt=0)
+    """Seconds between the `Keepalive` events that report a stream that is alive but has no reply text to show
+    (tool-call fragments, reasoning, usage chunks, comment lines). Keep it well under the runner's `heartbeat_limit`."""
     max_tool_rounds: int = Field(default=12, ge=1)
     """Requests one turn may make before it ends as `tool_loop_exceeded`."""
 
@@ -159,12 +167,14 @@ class OpenAICompatibleAgent:
             pool=self.config.connect_deadline,
             read=self.config.idle_deadline,
         )
-        async with httpx.AsyncClient(transport=self._transport, headers=headers, timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            transport=self._transport, headers=headers, timeout=timeout, follow_redirects=False
+        ) as client:
             for _ in range(self.config.max_tool_rounds):
                 round_ = _Round()
                 try:
-                    async for delta in self._stream_round(client, messages, specs, round_):
-                        yield ReplyDelta(text=delta)
+                    async for event in self._stream_round(client, messages, specs, round_):
+                        yield event
                     calls = self._finished_calls(round_)
                 except _EndpointError as failure:
                     yield ErrorEvent(code=failure.code, message=str(failure))
@@ -196,8 +206,9 @@ class OpenAICompatibleAgent:
 
     async def _stream_round(
         self, client: httpx.AsyncClient, messages: list[dict[str, Any]], specs: list[dict[str, Any]], into: _Round
-    ) -> AsyncIterator[str]:
-        """Send the conversation and relay the response. Yields reply text as it arrives; fills `into`."""
+    ) -> AsyncIterator[ReplyDelta | Keepalive]:
+        """Send the conversation and relay the response. Yields reply text as it arrives, and a `Keepalive` while the
+        stream is alive but has no text to show; fills `into`."""
         payload: dict[str, Any] = {"model": self.config.model, "messages": messages, "stream": True}
         if specs:
             payload["tools"] = specs
@@ -215,9 +226,11 @@ class OpenAICompatibleAgent:
             if response.status_code >= 400:
                 raise _status_error(response, await self._read_error_body(response))
             lines = response.aiter_lines()
+            loop = asyncio.get_running_loop()
+            last_data = last_sign = loop.time()
             while True:
                 try:
-                    async with asyncio.timeout(self.config.idle_deadline):
+                    async with asyncio.timeout(self._until_idle(last_data, loop.time())):
                         line = await anext(lines, None)
                 except TimeoutError:
                     raise _EndpointError(
@@ -229,15 +242,26 @@ class OpenAICompatibleAgent:
                     ) from None
                 if line is None or line.strip() == "data: [DONE]":
                     break
-                if not line.startswith("data:"):
-                    continue
-                text = self._absorb(line.removeprefix("data:").strip(), into)
-                if text:
-                    yield text
+                if line.startswith("data:"):
+                    last_data = loop.time()
+                    text = self._absorb(line.removeprefix("data:").strip(), into)
+                    if text:
+                        yield ReplyDelta(text=text)
+                        last_sign = loop.time()
+                        continue
+                elif not line.startswith(":"):
+                    continue  # a field this plugin does not use (event, id, retry) or a blank line
+                if loop.time() - last_sign >= self.config.keepalive_interval:
+                    yield Keepalive()
+                    last_sign = loop.time()
         finally:
             await response.aclose()
         if into.finish_reason is None:
             raise _EndpointError(AgentErrorCode.agent_unavailable, "the stream ended before the reply was complete")
+
+    def _until_idle(self, last_data: float, now: float) -> float:
+        """Seconds left before `idle_deadline` of silence since the last data chunk; comment lines do not count."""
+        return max(last_data + self.config.idle_deadline - now, 0)
 
     async def _read_error_body(self, response: httpx.Response) -> bytes:
         body = b""
@@ -258,22 +282,28 @@ class OpenAICompatibleAgent:
             chunk = json.loads(data)
             choices = chunk["choices"]
             if not choices:
-                return ""
+                return ""  # a usage chunk
             choice = choices[0]
             delta = choice["delta"]
             for fragment in delta.get("tool_calls") or ():
-                pending = into.calls.setdefault(fragment["index"], _PendingCall())
-                pending.call_id = fragment.get("id") or pending.call_id
+                index = fragment["index"]
+                if not isinstance(index, int):
+                    raise TypeError("a tool call index is an integer")
+                pending = into.calls.setdefault(index, _PendingCall())
+                call_id = fragment.get("id")
+                if call_id is not None and not isinstance(call_id, str):
+                    raise TypeError("a tool call id is a string")
+                pending.call_id = call_id or pending.call_id
                 function = fragment.get("function") or {}
                 pending.name += function.get("name") or ""
                 pending.arguments += function.get("arguments") or ""
             into.finish_reason = choice.get("finish_reason") or into.finish_reason
             text = delta.get("content") or ""
+            into.text += text
         except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
             raise _EndpointError(
                 AgentErrorCode.agent_failed, "the endpoint sent a stream this plugin cannot read"
             ) from None
-        into.text += text
         return text
 
     @staticmethod
