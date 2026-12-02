@@ -3,6 +3,8 @@ own scope, and the local issuer's token route answers only a caller on this mach
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import sys
 import time
 import uuid
@@ -166,7 +168,7 @@ async def test_the_local_token_route_answers_this_machine(running):
 async def test_the_local_token_route_refuses_a_caller_that_is_not_on_this_machine():
     app, _ = make_app()
     transport = httpx.ASGITransport(app=app, client=("203.0.113.9", 4000))
-    async with httpx.AsyncClient(transport=transport, base_url="http://app.test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         response = await client.post("/local/token", json={"subject": "dev"})
     assert response.status_code == 403
     assert "access_token" not in response.text
@@ -206,3 +208,57 @@ def test_the_core_modules_import_no_auth_library():
 async def test_the_local_token_route_refuses_an_email_as_subject_or_tenant(running):
     for body in ({"subject": "dev@example.test"}, {"subject": "dev", "tenant": "dev@example.test"}):
         assert (await running.client.post("/local/token", json=body)).status_code == 422
+
+
+async def test_one_subject_holding_tokens_for_two_tenants_never_gets_the_other_tenants_data(running):
+    """200 concurrent requests, alternating two tokens of the same subject: every answer belongs to its token."""
+    first = running.headers("sub-1", "tenant-a")
+    second = running.headers("sub-1", "tenant-b")
+    record_id = await running.create_record(first, scope="tenant-a")
+
+    async def read(index: int) -> tuple[int, int]:
+        headers = first if index % 2 == 0 else second
+        return (await running.client.get(f"/records/{record_id}", headers=headers)).status_code, index
+
+    answers = await asyncio.gather(*(read(i) for i in range(200)))
+    wrong = [index for status, index in answers if status != (200 if index % 2 == 0 else 404)]
+    assert wrong == []
+
+
+async def test_who_am_i_names_the_scope_of_this_requests_token_under_concurrency(running):
+    tokens = {"tenant-a": running.headers("sub-1", "tenant-a"), "tenant-b": running.headers("sub-1", "tenant-b")}
+
+    async def ask(index: int) -> tuple[str, str]:
+        wanted = "tenant-a" if index % 2 == 0 else "tenant-b"
+        return wanted, (await running.client.get("/me", headers=tokens[wanted])).json()["scope_id"]
+
+    assert all(wanted == got for wanted, got in await asyncio.gather(*(ask(i) for i in range(200))))
+
+
+@pytest.mark.parametrize("host", ["localhost", "localhost:8000", "127.0.0.1", "127.0.0.1:55555", "[::1]", "[::1]:8000"])
+async def test_the_local_token_route_answers_a_loopback_host_name(running, host):
+    response = await running.client.post("/local/token", json={"subject": "dev"}, headers={"Host": host})
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "rebind.evil.example",
+        "rebind.evil.example:8000",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "203.0.113.5",
+    ],
+)
+async def test_the_local_token_route_refuses_a_host_name_that_is_not_loopback(running, host):
+    """DNS rebinding: a page on another name that resolves to this machine must not get a token."""
+    response = await running.client.post("/local/token", json={"subject": "dev"}, headers={"Host": host})
+    assert response.status_code == 403
+    assert "access_token" not in response.text
+
+
+def test_the_local_provider_warns_at_start_that_it_is_for_development(caplog):
+    with caplog.at_level(logging.WARNING, logger="app.identity_local"):
+        make_app()
+    assert any("development" in record.getMessage() for record in caplog.records)

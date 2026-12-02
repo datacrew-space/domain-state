@@ -28,6 +28,7 @@ DEFAULT_AUDIENCE = "app-local"
 TOKEN_TYPE = "at+jwt"
 DEFAULT_TTL_SECONDS = 3600
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+"""Both the connection's address and the `Host` header's name must be one of these."""
 _REQUIRED_CLAIMS = ["exp", "iss", "aud", "sub", "jti"]
 TENANT_CLAIM = "tenant"
 """Optional: a tenancy shared by several subjects (a person and the agent credentials made for them). Without it
@@ -79,6 +80,10 @@ class LocalIssuer:
 
 class LocalIdentity(IdentityProvider):
     def __init__(self, issuer: LocalIssuer) -> None:
+        logger.warning(
+            "local sign-in is active: it is for development and tests only, because anyone who can reach this "
+            "machine's loopback address can get a token; set APP_AUTH to a real provider for a deployment"
+        )
         self.issuer = issuer
         self._keys = jwt.PyJWKSet.from_dict(issuer.jwks())
 
@@ -113,7 +118,10 @@ class LocalIdentity(IdentityProvider):
         def token(body: TokenRequest, request: Request) -> dict[str, str]:
             if not _is_local(request):
                 logger.warning("refused a local token request that did not come from this machine")
-                raise HTTPException(status_code=403, detail="local sign-in is for callers on this machine only")
+                raise HTTPException(
+                    status_code=403,
+                    detail="local sign-in is for callers on this machine, addressed by a loopback name, only",
+                )
             return {
                 "access_token": self.issuer.mint(subject=body.subject, tenant=body.tenant, agent=body.agent),
                 "token_type": "Bearer",
@@ -128,10 +136,21 @@ class TokenRequest(BaseModel):
     agent: bool = False
 
 
+def _host_name(host_header: str) -> str:
+    """The name part of a `Host` header: no port, no brackets around an IPv6 address."""
+    if host_header.startswith("["):
+        return host_header[1:].split("]", 1)[0]
+    return host_header.rsplit(":", 1)[0] if host_header.count(":") == 1 else host_header
+
+
 def _is_local(request: Request) -> bool:
-    """True only for a direct connection from this machine. A forwarding header means a proxy is in front, and
-    then the connection's address is the proxy's, not the caller's."""
+    """True only for a direct connection from this machine, addressed by a loopback name. A forwarding header
+    means a proxy is in front, and then the connection's address is the proxy's, not the caller's. The `Host`
+    header must name loopback too: a page on another name that resolves to this machine (DNS rebinding) sends
+    that name, and must not get a token."""
     if "x-forwarded-for" in request.headers or "forwarded" in request.headers:
+        return False
+    if _host_name(request.headers.get("host", "")).lower() not in _LOOPBACK_HOSTS:
         return False
     return request.client is not None and request.client.host in _LOOPBACK_HOSTS
 

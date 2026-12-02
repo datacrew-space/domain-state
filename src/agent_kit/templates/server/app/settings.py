@@ -21,7 +21,6 @@ DEFAULT_DATABASE = "app.db"
 DEFAULT_AGENT_PLUGIN = "openai_compatible"
 DEFAULT_ENDPOINT = {"base_url": "http://127.0.0.1:11434/v1", "model": "local-model"}
 """What the default plugin uses until the deployment says otherwise: a model server on this machine."""
-DEFAULT_AUTH = "local"
 MIN_TURN_KEY_LENGTH = 32
 
 
@@ -35,8 +34,9 @@ class Settings:
     """A SQLite file path, or `:memory:`."""
     agent: Mapping[str, Any] = field(default_factory=lambda: {"plugin": DEFAULT_AGENT_PLUGIN, **DEFAULT_ENDPOINT})
     """What `agent_kit.plugins.load_agent` takes: `plugin` names the plugin, the rest is its own settings."""
-    auth: str = DEFAULT_AUTH
-    """The identity provider's name (an entry point of the group `app.identity`)."""
+    auth: str = ""
+    """The identity provider's name (an entry point of the group `app.identity`). There is no default: an empty
+    name stops the start, so the local development issuer is never active by accident."""
     auth_options: Mapping[str, str] = field(default_factory=dict)
     """`audience`, `issuer` and `jwks_url`, for providers that take them."""
     turn_key: SecretStr = field(default_factory=lambda: SecretStr(secrets.token_urlsafe(48)))
@@ -55,7 +55,16 @@ def _json_object(name: str, raw: str) -> dict[str, Any]:
 
 
 def from_environ(environ: Mapping[str, str]) -> Settings:
-    """Settings from `environ` (normally `os.environ`). Anything unset takes its default."""
+    """Settings from `environ` (normally `os.environ`). Anything unset takes its default, except `APP_AUTH`, which
+    must be set."""
+    auth = environ.get("APP_AUTH")
+    if not auth:
+        raise SettingsError(
+            "APP_AUTH is not set: choose an identity provider. APP_AUTH=local is a development issuer that signs in "
+            "anyone on this machine and must not face other users; a deployment sets a provider that verifies a real "
+            "issuer (see the README, Identity)"
+        )
+
     plugin = environ.get("APP_AGENT_PLUGIN") or DEFAULT_AGENT_PLUGIN
     extra = (
         _json_object("APP_AGENT_SETTINGS", environ["APP_AGENT_SETTINGS"]) if environ.get("APP_AGENT_SETTINGS") else {}
@@ -87,7 +96,7 @@ def from_environ(environ: Mapping[str, str]) -> Settings:
     return Settings(
         database=environ.get("APP_DATABASE") or DEFAULT_DATABASE,
         agent=agent,
-        auth=environ.get("APP_AUTH") or DEFAULT_AUTH,
+        auth=auth,
         auth_options=options,
         turn_key=SecretStr(turn_key) if turn_key else SecretStr(secrets.token_urlsafe(48)),
     )

@@ -49,7 +49,7 @@ def make_app(agent: dict[str, Any] | None = None, **settings: Any) -> tuple[Fast
 @pytest.fixture
 async def running() -> AsyncIterator[Running]:
     app, issuer = make_app()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         yield Running(app, issuer, client)
 
 

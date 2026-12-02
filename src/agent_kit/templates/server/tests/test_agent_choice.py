@@ -20,7 +20,7 @@ SCOPE = "someone"
 
 async def one_turn(app, text: str) -> list[dict]:
     """Sign in with the app's own local issuer, make a record, run a turn and return the record's transcript."""
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         token = (await client.post("/local/token", json={"subject": "someone"})).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
         created = await client.post(
@@ -48,12 +48,13 @@ def environment(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
     ]:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("APP_DATABASE", ":memory:")
+    monkeypatch.setenv("APP_AUTH", values.get("APP_AUTH", "local"))
     for name, value in values.items():
         monkeypatch.setenv(name, value)
 
 
 def test_the_default_agent_is_the_openai_compatible_plugin_at_a_local_endpoint():
-    agent = load_agent(from_environ({}).agent)
+    agent = load_agent(from_environ({"APP_AUTH": "local"}).agent)
     assert agent.name == "openai_compatible"
 
 
@@ -89,6 +90,20 @@ def test_a_plugin_setting_it_does_not_know_is_refused_without_repeating_the_valu
 
 def test_a_settings_value_that_is_not_json_is_refused_without_repeating_it():
     with pytest.raises(SettingsError) as refused:
-        from_environ({"APP_AGENT_SETTINGS": "{secret-looking-value"})
+        from_environ({"APP_AUTH": "local", "APP_AGENT_SETTINGS": "{secret-looking-value"})
     assert "secret-looking-value" not in str(refused.value)
     assert "APP_AGENT_SETTINGS" in str(refused.value)
+
+
+def test_the_app_does_not_start_without_an_explicit_identity_choice(monkeypatch):
+    environment(monkeypatch)
+    monkeypatch.delenv("APP_AUTH")
+    with pytest.raises(SettingsError) as refused:
+        create_app_from_env()
+    assert "APP_AUTH" in str(refused.value)
+    assert "local" in str(refused.value)  # it says what the development choice is
+
+
+def test_an_empty_identity_choice_is_refused_too():
+    with pytest.raises(SettingsError):
+        from_environ({"APP_AUTH": ""})

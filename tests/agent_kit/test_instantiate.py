@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from agent_kit.instantiate import (
+    InstantiateError,
     InvalidNameError,
     TargetNotEmptyError,
     instantiate,
@@ -120,3 +121,47 @@ def test_python_dash_m_runs_it(tmp_path):
     )
     assert done.returncode == 0, done.stderr
     assert "app/domain.py" in tree(target)
+
+
+class DiskFailure(OSError):
+    """Raised by the patched writer, standing in for a full disk or a revoked permission."""
+
+
+def fail_on_write(monkeypatch, number: int) -> None:
+    real = Path.write_text
+    calls = {"count": 0}
+
+    def write_text(self, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == number:
+            raise DiskFailure("no space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+
+
+def test_a_write_that_fails_midway_leaves_no_directory_it_created(tmp_path, monkeypatch):
+    sibling = tmp_path / "other.txt"
+    sibling.write_text("mine", encoding="utf-8")
+    fail_on_write(monkeypatch, 7)
+    with pytest.raises(InstantiateError):
+        instantiate(tmp_path / "new" / "app", name="notes")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["other.txt"]
+    assert sibling.read_text(encoding="utf-8") == "mine"
+
+
+def test_a_write_that_fails_midway_leaves_a_directory_that_was_empty_still_empty(tmp_path, monkeypatch):
+    target = tmp_path / "empty"
+    target.mkdir()
+    fail_on_write(monkeypatch, 12)
+    with pytest.raises(InstantiateError):
+        instantiate(target, name="notes")
+    assert target.is_dir()
+    assert list(target.iterdir()) == []
+
+
+def test_a_write_that_fails_at_once_is_reported_as_a_command_error(tmp_path, monkeypatch, capsys):
+    fail_on_write(monkeypatch, 1)
+    assert main([str(tmp_path / "app"), "--name", "notes"]) == 2
+    assert "no space left on device" in capsys.readouterr().err
+    assert not (tmp_path / "app").exists()

@@ -27,9 +27,9 @@ from fastapi.responses import FileResponse
 
 from app.domain import AGENT, SYSTEM, domain
 from app.identity import (
-    IdentityDirectory,
     IdentityProvider,
     ScopeAuthorizer,
+    ScopedPrincipal,
     load_identity,
     principal_dependency,
 )
@@ -54,8 +54,7 @@ def build_app(
     agent: Agent,
     store: SqliteStore | InMemoryStore,
 ) -> FastAPI:
-    directory = IdentityDirectory()
-    service = DomainService(domain, store, ScopeAuthorizer(directory), turn_lock=RenewableInMemoryTurnLock())
+    service = DomainService(domain, store, ScopeAuthorizer(), turn_lock=RenewableInMemoryTurnLock())
     credentials = HmacTurnCredentials(settings.turn_key, SystemClock(), agent_id=settings.agent_id, agent_role=AGENT)
     surface = AppToolSurface(domain)
     runner = TurnRunner(
@@ -76,7 +75,7 @@ def build_app(
         if isinstance(store, SqliteStore):
             store.close()
 
-    resolve = principal_dependency(identity, directory)
+    resolve = principal_dependency(identity)
     app = create_user_app(domain, service, runner, resolve, lifespan=lifespan)
 
     extra = identity.routes()
@@ -84,11 +83,11 @@ def build_app(
         app.include_router(extra)
 
     @app.get("/me", tags=["app"], summary="Who the caller is, and the scope its records belong to")
-    async def me(principal: Principal = Depends(resolve)) -> dict[str, str]:  # noqa: B008 (a FastAPI dependency)
+    async def me(principal: ScopedPrincipal = Depends(resolve)) -> dict[str, str]:  # noqa: B008 (a FastAPI dependency)
         return {
             "actor_id": principal.actor_id,
             "role": principal.role,
-            "scope_id": directory.scope_of(principal.actor_id) or "",
+            "scope_id": principal.scope,
         }
 
     @app.get("/health", tags=["app"], include_in_schema=False)

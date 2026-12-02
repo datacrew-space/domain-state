@@ -75,6 +75,30 @@ def _walk(node: Traversable, prefix: tuple[str, ...] = ()) -> list[tuple[tuple[s
     return found
 
 
+def _make_directories(directory: Path, made: list[Path]) -> None:
+    """Create `directory` and any missing parents, recording each one made, so only those can be removed again."""
+    missing = [directory, *(parent for parent in directory.parents if not parent.exists())]
+    missing = [path for path in missing if not path.exists()]
+    for path in reversed(missing):
+        path.mkdir()
+        made.append(path)
+
+
+def _roll_back(written: list[Path], made_directories: list[Path]) -> None:
+    """Remove what this run created and nothing else: the files it wrote, then the directories it made, deepest
+    first. A directory that held anything before the run was never recorded, so it is never touched."""
+    for path in reversed(written):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("could not remove %s while undoing a failed write", path)
+    for directory in reversed(made_directories):
+        try:
+            directory.rmdir()
+        except OSError:
+            logger.warning("could not remove %s while undoing a failed write", directory)
+
+
 def instantiate(target: Path, *, name: str, domain_state: str = DEFAULT_DOMAIN_STATE) -> list[Path]:
     """Write the template into `target` (created if missing) and return the files written.
 
@@ -94,14 +118,23 @@ def instantiate(target: Path, *, name: str, domain_state: str = DEFAULT_DOMAIN_S
         "__DOMAIN_STATE_REQUIREMENT__": domain_state,
     }
     written: list[Path] = []
-    for parts, source in _walk(root):
-        destination = target.joinpath(*parts)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        text = source.read_text(encoding="utf-8")
-        for token, value in substitutions.items():
-            text = text.replace(token, value)
-        destination.write_text(text, encoding="utf-8", newline="\n")
-        written.append(destination)
+    made_directories: list[Path] = []
+    completed = False
+    try:
+        for parts, source in _walk(root):
+            destination = target.joinpath(*parts)
+            _make_directories(destination.parent, made_directories)
+            text = source.read_text(encoding="utf-8")
+            for token, value in substitutions.items():
+                text = text.replace(token, value)
+            written.append(destination)
+            destination.write_text(text, encoding="utf-8", newline="\n")
+        completed = True
+    except OSError as err:
+        raise InstantiateError(f"could not write {target}: {err.strerror or err}; nothing was left behind") from err
+    finally:
+        if not completed:
+            _roll_back(written, made_directories)
     logger.info("wrote %d files to %s", len(written), target)
     return written
 

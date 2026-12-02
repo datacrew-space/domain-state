@@ -71,7 +71,7 @@ async def test_an_openai_compatible_agent_calls_a_tool_and_the_entry_is_written_
     fake = build_fake_openai(reply="I added the entry.", entry_title="From the agent")
     with serve(fake) as endpoint:
         app, issuer = make_app({"plugin": "openai_compatible", "base_url": f"{endpoint}/v1", "model": "fake"})
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
             running = Running(app, issuer, client)
             headers = running.headers()
             record_id = await running.create_record(headers)
