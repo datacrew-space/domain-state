@@ -145,39 +145,39 @@ class SseConnection:
     def resume(self) -> None:
         self._flowing.set()
 
-    async def next(self, timeout: float | None = None) -> SseEvent | None:
+    async def next(self, within: float | None = None) -> SseEvent | None:
         """The next event, or None once the response has ended."""
-        item = await asyncio.wait_for(self._events.get(), timeout or self.timeout)
+        item = await asyncio.wait_for(self._events.get(), within or self.timeout)
         if item is _END:
             self._events.put_nowait(_END)
             return None
         return item
 
-    async def until(self, event: str, *, timeout: float | None = None) -> list[SseEvent]:
+    async def until(self, event: str, *, within: float | None = None) -> list[SseEvent]:
         """Events up to and including the first named `event`. Raises `SseError` if the stream ends first."""
         seen: list[SseEvent] = []
         while True:
-            item = await self.next(timeout)
+            item = await self.next(within)
             if item is None:
                 raise SseError(f"the stream ended before {event!r}; saw {[e.event for e in seen]}")
             seen.append(item)
             if item.event == event:
                 return seen
 
-    async def collect(self, count: int, *, timeout: float | None = None) -> list[SseEvent]:
+    async def collect(self, count: int, *, within: float | None = None) -> list[SseEvent]:
         out: list[SseEvent] = []
         for _ in range(count):
-            item = await self.next(timeout)
+            item = await self.next(within)
             if item is None:
                 break
             out.append(item)
         return out
 
-    async def ended(self, timeout: float | None = None) -> bool:
-        """Whether the response ends within `timeout`, discarding any events still arriving."""
+    async def ended(self, within: float | None = None) -> bool:
+        """Whether the response ends within `within`, discarding any events still arriving."""
         try:
-            async with asyncio.timeout(timeout or self.timeout):
-                while await self.next(timeout) is not None:
+            async with asyncio.timeout(within or self.timeout):
+                while await self.next(within) is not None:
                     pass
         except TimeoutError:
             return False
