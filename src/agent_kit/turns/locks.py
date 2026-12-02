@@ -20,6 +20,12 @@ class RenewableTurnLock(TurnLock, Protocol):
         lapsed and may have been taken by another holder)."""
         ...
 
+    async def holder(self, key: str, *, now: datetime) -> str | None:
+        """The token currently holding `key`, or None when it is free or its expiry has passed. A read only: it
+        never takes, moves or frees the lock. Any process sharing the backend sees the same answer, which is how a
+        credential is refused everywhere once its turn no longer holds the lock."""
+        ...
+
 
 class RenewableInMemoryTurnLock(InMemoryTurnLock):
     """Single-process reference `RenewableTurnLock`."""
@@ -31,3 +37,10 @@ class RenewableInMemoryTurnLock(InMemoryTurnLock):
                 return False
             self._held[key] = (token, now + ttl)
             return True
+
+    async def holder(self, key: str, *, now: datetime) -> str | None:
+        async with self._lock:
+            held = self._held.get(key)
+            if held is None or held[1] <= now:
+                return None
+            return held[0]
