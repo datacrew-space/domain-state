@@ -27,17 +27,17 @@ One operation: run a turn.
 
 ```python
 class Agent(Protocol):
-    name: str                                  # plugin name, stored on the run record
-    stateful: bool                             # True: agent keeps the conversation, send only the new input
-    tool_mode: Literal["inline", "remote"]     # which ToolAccess shape the plugin consumes
+    name: str  # plugin name, stored on the run record
+    stateful: bool  # True: agent keeps the conversation, send only the new input
+    tool_mode: Literal["inline", "remote"]  # which ToolAccess shape the plugin consumes
 
     def run_turn(
         self,
         *,
-        conversation_ref: str | None,          # opaque; None on the first turn of a conversation
+        conversation_ref: str | None,  # opaque; None on the first turn of a conversation
         turn: TurnInput,
-        tools: ToolAccess,                     # InlineTools | RemoteTools, matching tool_mode
-        transcript: Sequence[TranscriptEntry] = (),   # filled only when stateful is False
+        tools: ToolAccess,  # InlineTools | RemoteTools, matching tool_mode
+        transcript: Sequence[TranscriptEntry] = (),  # filled only when stateful is False
     ) -> AsyncIterator[AgentEvent]: ...
 ```
 
@@ -106,6 +106,8 @@ class TurnRunner:
 
 `TurnConfig`: `heartbeat_limit` (default 120 s), `tool_deadline` (60 s), `close_deadline` (10 s), `credential_ttl` (30 min), `runs_collection` ("runs"), `transcript_collection` (None).
 
+Raised by the runner: `TurnConfigError` (wiring: non-renewable lock, non-system principal, remote agent with no endpoint, closed runner), `TranscriptNotConfiguredError`, `TurnAbandonedError` (from `TurnStream.wait()` when `aclose()` ended the turn), and the service's `TurnInProgressError` / `NotFoundError` from `start`.
+
 `ToolSurface` (implemented by the tool layer): `endpoint: str | None`, `definitions(role) -> Sequence[ToolDefinition]`, `async execute(credential: SecretStr, call: ToolCall) -> ToolResult`.
 
 ### State machine
@@ -129,12 +131,14 @@ Rules:
 
 1. `start` takes the turn lock (`service.begin_turn`, which checks the caller may write) and then writes the run record in one commit (`start_turn_run`, a verb that creates the record and starts it). A held lock raises the existing `TurnInProgressError` (409 `turn_in_progress`) and writes nothing. Lock and record are released and failed together if anything after the lock fails.
 2. Any `running` record found while holding a freshly taken lock belongs to a dead turn (the lock lapsed) and is marked `turn_stalled` first.
-3. The lock is renewed to `now + heartbeat_limit` on start, on every agent event (keepalive included) and on entry to and exit from a tool call. The lock lapsing is therefore the persisted heartbeat; no per-event database write exists.
-4. Every await on the agent carries a deadline: the wait for the next event (`heartbeat_limit`, extended by tool activity), each tool call (`tool_deadline`), and closing the agent stream (`close_deadline`). There is no whole-turn clock.
+3. The lock is renewed to `now + heartbeat_limit` on start, on every agent event (keepalive included) and on entry to and exit from a tool call. The lock lapsing is therefore the persisted heartbeat; no per-event database write exists. The service's turn lock MUST be a `RenewableTurnLock` (`acquire`, `release` and `renew(key, token, ttl, now) -> bool`; `RenewableInMemoryTurnLock` is the reference); the runner refuses any other at construction, because `domain_state.ports.TurnLock` has no renew.
+4. Every await on the agent carries a deadline: the wait for the next event (`heartbeat_limit`; while an inline tool call is running, the longer of that and `tool_deadline`, with the lock renewed to match), each tool call (`tool_deadline`; a timeout becomes an `is_error` result with code `tool_timeout`, and the turn continues), and closing the agent stream (`close_deadline`). There is no whole-turn clock. A remote harness's tool activity is not visible to the runner; its `tool_started`/`tool_finished` events are the heartbeat.
 5. The turn runs in a background task owned by the runner, so a disconnected client does not end it. On the terminal event the runner finishes the run record (`finish_turn_run`, sets `conversation_ref`), releases the lock, and only then relays the terminal agent event and `turn_ended`, so a client that sees them can start the next turn.
 6. `reclaim_stalled(aggregates)` tries the lock of each named aggregate with the system principal; if it gets it, the holder is dead, so it marks any `running` record stalled and releases. Hosts pass the aggregates to sweep (their own list); there is no global index of active turns in the state core. The system principal MUST be able to read and write every aggregate.
 7. `aclose()` cancels running turns without finishing them (as a crash would). Records stay `running` and are reclaimed after the lock lapses.
 8. A finish that finds the record already terminal (reclaimed from elsewhere) is logged and ignored.
+9. Endings the runner decides (`turn_stalled`, `turn_lock_lost`, `turn_start_failed`, `transcript_write_failed`) are signalled by `turn_ended` alone; there is no `error` event, because `AgentErrorCode` is the agent's closed set. An agent failure (an `error` event, a raised `AgentPortError`, a crash, a stream with no terminal event) reaches the client as an `error` event with an `AgentErrorCode` and then `turn_ended`.
+10. A restart never resumes a turn; and the run id is the id of the run record, minted by the `start_turn_run` commit.
 
 `TurnStream`: `run_id`, async iterable of `TurnEvent`, `await wait() -> TurnEnded`. `TurnEvent` is the closed union `turn_started(run_id, conversation_ref)` | the six agent events | `turn_ended(run_id, status "completed"|"failed", error_code, conversation_ref)`. `subscribe()` yields `TurnEnvelope(run_id, event)` for every turn on the aggregate; the caller (route) has already checked read access.
 
@@ -176,7 +180,7 @@ There is no terminal event for the stream itself. Order within one run: `turn_st
 
 ## 7. Plugin contract suite (`agent_kit.testing`)
 
-`make_agent_contract_tests(factory)`, in the style of `make_conformance_tests`: `factory(scenario: Scenario) -> Agent` builds the plugin against a recorded or fake endpoint behaving as the scenario says. The suite checks: exactly one terminal event, last; reply deltas reassemble to the scripted reply; `Done` carries a non-empty ref that the plugin accepts on the next turn; inline plugins call the executor with the scripted name and arguments and bracket it with `tool_started`/`tool_finished` of one `call_id`, an error result gives `status="error"` and the turn continues; remote plugins hand the endpoint and credential to the harness unchanged; a backend failure becomes an `error` event with a named code; no event or repr carries the credential; closing the stream early returns promptly. `FakeAgent(script, stateful=..., tool_mode=...)` replays a scripted turn in either mode and passes it.
+`make_agent_contract_tests(factory, checks=None)` (module `agent_kit.testing.pytest_plugin`, in the style of `make_conformance_tests`; the checks themselves are `agent_kit.testing.contract.CHECKS`): `factory(scenario: Scenario) -> Agent` builds the plugin against a recorded or fake endpoint behaving as the scenario says. `Scenario` has `reply`, `conversation_ref`, `tool` (inline: the backend asks for this tool call), `failure` (an `AgentErrorCode`) and `handed` (remote: the backend appends `(endpoint, credential)` for each tool endpoint it is handed). A check that does not apply to a plugin's mode is skipped. The suite checks: exactly one terminal event, last; reply deltas reassemble to the scripted reply; `Done` carries a non-empty ref that the plugin accepts on the next turn; inline plugins call the executor with the scripted name and arguments and bracket it with `tool_started`/`tool_finished` of one `call_id`, an error result gives `status="error"` and the turn continues; remote plugins hand the endpoint and credential to the harness unchanged; a backend failure becomes an `error` event with a named code; no event or repr carries the credential; closing the stream early returns promptly. `FakeAgent(script, stateful=..., tool_mode=...)` replays a scripted turn (events, `CallTool`, `Callback`, `Sleep`, `Hang`, `Raise`) in either mode and passes it (`fake_agent_factory`).
 
 ## 8. Not decided here
 

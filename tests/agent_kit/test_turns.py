@@ -1,0 +1,606 @@
+"""The turn module through its public interface: start, stream, reclaim, subscribe, close."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Literal
+
+import pytest
+from pydantic import SecretStr
+
+from agent_kit.port import (
+    AgentEvent,
+    AgentRejectedError,
+    AgentUnavailableError,
+    Done,
+    ErrorEvent,
+    HmacTurnCredentials,
+    ReplyDelta,
+    ToolAccess,
+    ToolCall,
+    TranscriptEntry,
+    TurnInput,
+)
+from agent_kit.testing import Callback, CallTool, FakeAgent, Hang, Raise, scripted_reply
+from agent_kit.turns import (
+    LOCK_LOST,
+    STALLED,
+    RenewableInMemoryTurnLock,
+    TranscriptNotConfiguredError,
+    TurnAbandonedError,
+    TurnConfig,
+    TurnConfigError,
+    TurnEnded,
+    TurnRunner,
+    TurnStream,
+)
+from domain_state.errors import GuardFailedError, NotFoundError, TurnInProgressError
+from domain_state.ops import OpContext
+from domain_state.ports import AllowAllAuthorizer
+from domain_state.service import DomainService
+from domain_state.stores.memory import InMemoryStore
+from domain_state.stores.sqlite import SqliteStore
+from domain_state.turns import InMemoryTurnLock
+from tests.agent_kit.turn_domain import SYSTEM, NotesSurface, domain
+from tests.conftest import AGENT, OWNER, FakeClock, ctx
+
+KEY = SecretStr("t" * 40)
+TIMEOUT = 5
+
+
+@dataclass
+class World:
+    service: DomainService
+    lock: RenewableInMemoryTurnLock
+    clock: FakeClock
+    credentials: HmacTurnCredentials
+    surface: NotesSurface
+    room: str
+    store: InMemoryStore | SqliteStore
+
+    def runner(self, agent, **config) -> TurnRunner:
+        return TurnRunner(
+            self.service,
+            agent=agent,
+            credentials=self.credentials,
+            tools=self.surface,
+            system_principal=SYSTEM,
+            config=TurnConfig(**config),
+        )
+
+    def fresh_process(self) -> World:
+        """A second process: its own service, credentials and surface over the same store and the same lock."""
+        service = DomainService(domain, self.store, AllowAllAuthorizer(), clock=self.clock, turn_lock=self.lock)
+        credentials = HmacTurnCredentials(KEY, self.clock, agent_id="agent-kit", agent_role="agent:author")
+        return World(
+            service, self.lock, self.clock, credentials, NotesSurface(service, credentials), self.room, self.store
+        )
+
+    async def runs(self) -> list[dict]:
+        return (await self.service.get("room", self.room, SYSTEM)).aggregate["runs"]
+
+    async def state(self) -> dict:
+        return (await self.service.get("room", self.room, SYSTEM)).aggregate
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+async def world(request, clock) -> World:
+    store = InMemoryStore() if request.param == "memory" else SqliteStore(":memory:")
+    lock = RenewableInMemoryTurnLock()
+    service = DomainService(domain, store, AllowAllAuthorizer(), clock=clock, turn_lock=lock)
+    credentials = HmacTurnCredentials(KEY, clock, agent_id="agent-kit", agent_role="agent:author")
+    room = (await service.create("room", {"title": "Planning"}, ctx())).aggregate_id
+    return World(service, lock, clock, credentials, NotesSurface(service, credentials), room, store)
+
+
+@pytest.fixture
+async def runners():
+    """Runners made by a test are closed with it, so no turn outlives its test."""
+    made: list[TurnRunner] = []
+    yield made
+    for runner in made:
+        await runner.aclose()
+
+
+def make(runners: list[TurnRunner], world: World, agent, **config) -> TurnRunner:
+    runner = world.runner(agent, **config)
+    runners.append(runner)
+    return runner
+
+
+async def drain(stream: TurnStream) -> list:
+    async def collect() -> list:
+        return [event async for event in stream]
+
+    return await asyncio.wait_for(collect(), TIMEOUT)
+
+
+async def start(runner: TurnRunner, world: World, text: str = "hello", **kwargs) -> TurnStream:
+    return await runner.start("room", world.room, OWNER, TurnInput(text=text), **kwargs)
+
+
+async def ended(stream: TurnStream) -> TurnEnded:
+    return await asyncio.wait_for(stream.wait(), TIMEOUT)
+
+
+class GatedAgent:
+    """Yields `first`, waits for `gate`, then yields `rest`: lets a test act mid-turn."""
+
+    name = "gated"
+    stateful = True
+    tool_mode: Literal["inline", "remote"] = "inline"
+
+    def __init__(self, first: Sequence[AgentEvent], rest: Sequence[AgentEvent], *, then_hang: bool = False) -> None:
+        self.first, self.rest, self.then_hang = list(first), list(rest), then_hang
+        self.gate = asyncio.Event()
+
+    async def run_turn(
+        self,
+        *,
+        conversation_ref: str | None,
+        turn: TurnInput,
+        tools: ToolAccess,
+        transcript: Sequence[TranscriptEntry] = (),
+    ) -> AsyncIterator[AgentEvent]:
+        for event in self.first:
+            yield event
+        await self.gate.wait()
+        for event in self.rest:
+            yield event
+        if self.then_hang:
+            await asyncio.Event().wait()
+
+
+def types_of(events: list) -> list[str]:
+    return [event.type for event in events]
+
+
+# --- the happy path ---------------------------------------------------------------------------------
+
+
+async def test_a_turn_records_a_run_runs_tools_as_the_agent_and_frees_the_lock(world, runners):
+    script = [
+        ReplyDelta(text="Adding "),
+        CallTool("add_note", {"title": "Buy tape"}),
+        ReplyDelta(text="done."),
+        Done(conversation_ref="conv-1"),
+    ]
+    agent = FakeAgent(script)
+    runner = make(runners, world, agent)
+
+    stream = await start(runner, world)
+    events = await drain(stream)
+
+    assert types_of(events) == [
+        "turn_started",
+        "reply_delta",
+        "tool_started",
+        "tool_finished",
+        "reply_delta",
+        "done",
+        "turn_ended",
+    ]
+    last = events[-1]
+    assert (last.status, last.error_code, last.conversation_ref) == ("completed", None, "conv-1")
+    [run] = await world.runs()
+    assert (run["id"], run["status"], run["conversation_ref"]) == (stream.run_id, "completed", "conv-1")
+    assert (run["kind"], run["agent"], run["started_by"]) == ("turn", "fake", OWNER.actor_id)
+    assert run["error_code"] is None and run["duration_ms"] is not None
+
+    [note] = (await world.state())["notes"]
+    frames = await world.service.history("room", world.room, SYSTEM, item_id=note["id"])
+    actor = frames[-1].actor
+    assert (actor.agent_run_id, actor.actor_id, actor.role) == (stream.run_id, "agent-kit", "agent:author")
+
+    second = await start(runner, world, "again")
+    await drain(second)
+    assert agent.calls[1].conversation_ref == "conv-1", "the next turn continues the stored conversation"
+
+
+async def test_a_remote_agent_gets_the_endpoint_and_a_credential_that_acts_as_the_run(world, runners):
+    async def use_harness(tools) -> None:
+        result = await world.surface.execute(
+            tools.credential, ToolCall(call_id="c", name="add_note", arguments={"title": "x"})
+        )
+        assert not result.is_error
+
+    agent = FakeAgent([Callback(use_harness), *scripted_reply("ok")], tool_mode="remote")
+    stream = await start(make(runners, world, agent), world)
+    await drain(stream)
+
+    assert agent.calls[0].tools.endpoint == world.surface.endpoint
+    [note] = (await world.state())["notes"]
+    frame = (await world.service.history("room", world.room, SYSTEM, item_id=note["id"]))[-1]
+    assert frame.actor.agent_run_id == stream.run_id
+
+
+async def test_the_credential_is_scoped_to_the_run_and_aggregate(world, runners):
+    seen = {}
+
+    async def inspect(tools) -> None:
+        seen["claims"] = await world.credentials.verify(tools.credential)
+
+    agent = FakeAgent([Callback(inspect), *scripted_reply("ok")], tool_mode="remote")
+    stream = await start(make(runners, world, agent), world)
+    await drain(stream)
+    claims = seen["claims"]
+    assert (claims.user_id, claims.run_id, claims.aggregate_type, claims.aggregate_id) == (
+        OWNER.actor_id,
+        stream.run_id,
+        "room",
+        world.room,
+    )
+
+
+# --- one turn at a time -----------------------------------------------------------------------------
+
+
+async def test_a_second_start_is_refused_and_writes_nothing(world, runners):
+    runner = make(runners, world, FakeAgent([Hang()]))
+    first = await start(runner, world)
+    with pytest.raises(TurnInProgressError):
+        await start(runner, world)
+    assert [r["id"] for r in await world.runs()] == [first.run_id]
+
+
+async def test_a_turn_by_someone_who_cannot_write_is_refused(world, runners):
+    strict = DomainService(domain, world.store, _ReadOnly(), clock=world.clock, turn_lock=world.lock)
+    runner = TurnRunner(
+        strict,
+        agent=FakeAgent(scripted_reply("x")),
+        credentials=world.credentials,
+        tools=world.surface,
+        system_principal=SYSTEM,
+    )
+    with pytest.raises(NotFoundError):
+        await runner.start("room", world.room, OWNER, TurnInput(text="hi"))
+    assert await world.runs() == []
+
+
+class _ReadOnly:
+    async def can_read(self, principal, meta) -> bool:
+        return True
+
+    async def can_write(self, principal, meta) -> bool:
+        return False
+
+
+# --- heartbeat and deadlines ------------------------------------------------------------------------
+
+
+async def test_every_event_renews_the_lock(world, runners):
+    agent = GatedAgent([ReplyDelta(text="a")], [ReplyDelta(text="b")], then_hang=True)
+    runner = make(runners, world, agent)
+    stream = await start(runner, world)
+    await asyncio.wait_for(anext(stream), TIMEOUT)  # turn_started
+    await asyncio.wait_for(anext(stream), TIMEOUT)  # first delta
+
+    world.clock.advance(seconds=100)
+    agent.gate.set()
+    await asyncio.wait_for(anext(stream), TIMEOUT)  # second delta: the lock now lasts to +220s, not +120s
+    world.clock.advance(seconds=100)  # +200s
+    with pytest.raises(TurnInProgressError):
+        await start(runner, world)
+    world.clock.advance(seconds=21)  # +221s: silent since +100s, so the lock has lapsed
+    await runner.reclaim_stalled([("room", world.room)])
+    assert [r["status"] for r in await world.runs()] == ["failed"]
+
+
+async def test_a_silent_agent_is_failed_as_stalled_and_frees_the_lock(world, runners):
+    runner = make(runners, world, FakeAgent([Hang()]), heartbeat_limit=timedelta(milliseconds=60))
+    stream = await start(runner, world)
+    result = await ended(stream)
+
+    assert (result.status, result.error_code) == ("failed", STALLED)
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"], run["conversation_ref"]) == ("failed", STALLED, None)
+    again = await start(make(runners, world, FakeAgent(scripted_reply("ok"))), world)
+    assert (await ended(again)).status == "completed"
+
+
+async def test_a_slow_tool_call_does_not_stall_the_turn_but_hits_its_own_deadline(world, runners):
+    world.surface.delay = 0.5
+    agent = FakeAgent([CallTool("add_note", {"title": "slow"}), *scripted_reply("went on")])
+    runner = make(
+        runners,
+        world,
+        agent,
+        heartbeat_limit=timedelta(seconds=30),
+        tool_deadline=timedelta(milliseconds=50),
+    )
+    result = await ended(await start(runner, world))
+
+    assert result.status == "completed"
+    assert agent.tool_results[0].is_error and "timed out" in str(agent.tool_results[0].content)
+    assert (await world.state())["notes"] == []
+
+
+async def test_tool_activity_extends_the_silence_limit(world, runners):
+    world.surface.delay = 0.15
+    agent = FakeAgent([CallTool("add_note", {"title": "slow"}), *scripted_reply("fine")])
+    runner = make(
+        runners,
+        world,
+        agent,
+        heartbeat_limit=timedelta(milliseconds=100),
+        tool_deadline=timedelta(seconds=5),
+    )
+    result = await ended(await start(runner, world))
+    assert result.status == "completed", "a tool that outlasts the silence limit is activity, not silence"
+
+
+async def test_a_lost_lock_fails_the_turn(world, runners):
+    agent = GatedAgent([ReplyDelta(text="a")], [ReplyDelta(text="b"), Done(conversation_ref="c")])
+    runner = make(runners, world, agent)
+    stream = await start(runner, world)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    world.lock._held.clear()  # the lock is taken from under the turn (a lapsed lease handed to someone else)
+    agent.gate.set()
+    result = await ended(stream)
+    assert (result.status, result.error_code) == ("failed", LOCK_LOST)
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"]) == ("failed", LOCK_LOST)
+
+
+# --- failures ---------------------------------------------------------------------------------------
+
+
+async def test_an_error_event_fails_the_run_with_the_agents_code(world, runners):
+    agent = FakeAgent([ReplyDelta(text="partial"), ErrorEvent(code="agent_rejected", message="no")])
+    events = await drain(await start(make(runners, world, agent), world))
+    assert types_of(events) == ["turn_started", "reply_delta", "error", "turn_ended"]
+    assert events[-1].error_code == "agent_rejected"
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"]) == ("failed", "agent_rejected")
+    assert (
+        await ended(await start(make(runners, world, FakeAgent(scripted_reply("ok"))), world))
+    ).status == "completed"
+
+
+async def test_a_raised_port_error_becomes_a_named_error(world, runners):
+    for error, code in [
+        (AgentUnavailableError("down"), "agent_unavailable"),
+        (AgentRejectedError("no"), "agent_rejected"),
+    ]:
+        events = await drain(await start(make(runners, world, FakeAgent([Raise(error)])), world))
+        assert (events[-2].type, events[-2].code.value, events[-1].error_code) == ("error", code, code)
+
+
+async def test_a_crashing_plugin_fails_the_run_and_logs_the_traceback(world, runners, caplog):
+    with caplog.at_level(logging.ERROR, logger="agent_kit"):
+        events = await drain(await start(make(runners, world, FakeAgent([Raise(RuntimeError("kaboom"))])), world))
+    assert events[-1].error_code == "agent_failed"
+    assert [r.exc_info[0] for r in caplog.records if r.exc_info] == [RuntimeError]
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"]) == ("failed", "agent_failed")
+
+
+async def test_a_stream_that_ends_without_a_terminal_event_fails_the_run(world, runners):
+    events = await drain(await start(make(runners, world, FakeAgent([ReplyDelta(text="half")])), world))
+    assert events[-1].error_code == "agent_failed"
+    assert (await world.runs())[0]["status"] == "failed"
+
+
+async def test_a_failed_start_leaves_no_lock_and_no_running_record(world, runners):
+    class Broken(HmacTurnCredentials):
+        async def mint(self, *args, **kwargs):
+            raise RuntimeError("no keys today")
+
+    runner = TurnRunner(
+        world.service,
+        agent=FakeAgent(scripted_reply("x")),
+        credentials=Broken(KEY, world.clock, agent_id="a", agent_role="agent:author"),
+        tools=world.surface,
+        system_principal=SYSTEM,
+    )
+    with pytest.raises(RuntimeError):
+        await runner.start("room", world.room, OWNER, TurnInput(text="hi"))
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"]) == ("failed", "turn_start_failed")
+    assert (
+        await ended(await start(make(runners, world, FakeAgent(scripted_reply("ok"))), world))
+    ).status == "completed"
+
+
+# --- restart ----------------------------------------------------------------------------------------
+
+
+async def test_a_restart_mid_turn_ends_stalled_once_the_lock_lapses(world, runners):
+    first = world.runner(FakeAgent([ReplyDelta(text="a"), Hang()]))
+    stream = await start(first, world)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    await first.aclose()
+    with pytest.raises(TurnAbandonedError):
+        await stream.wait()
+    assert [r["status"] for r in await world.runs()] == ["running"]
+
+    process = world.fresh_process()
+    sweeper = make(runners, process, FakeAgent(scripted_reply("x")))
+    assert await sweeper.reclaim_stalled([("room", world.room)]) == [], "the dead turn's lock has not lapsed yet"
+    world.clock.advance(seconds=121)
+    assert await sweeper.reclaim_stalled([("room", world.room)]) == [stream.run_id]
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"]) == ("failed", STALLED)
+    assert await sweeper.reclaim_stalled([("room", world.room)]) == []
+
+
+async def test_the_next_start_stalls_a_dead_turn_before_its_own_run(world, runners):
+    first = world.runner(FakeAgent([Hang()]))
+    dead = await start(first, world)
+    await first.aclose()
+    world.clock.advance(seconds=121)
+
+    process = world.fresh_process()
+    result = await ended(await start(make(runners, process, FakeAgent(scripted_reply("ok"))), process))
+    assert result.status == "completed"
+    runs = {r["id"]: r for r in await world.runs()}
+    assert (runs[dead.run_id]["status"], runs[dead.run_id]["error_code"]) == ("failed", STALLED)
+
+
+async def test_reclaim_leaves_a_live_turn_alone(world, runners):
+    runner = make(runners, world, FakeAgent([Hang()]))
+    await start(runner, world)
+    assert await runner.reclaim_stalled([("room", world.room)]) == []
+    assert (await world.runs())[0]["status"] == "running"
+
+
+# --- transcript for stateless agents ------------------------------------------------------------------
+
+
+async def test_a_stateless_agent_is_given_the_prior_transcript(world, runners):
+    agent = FakeAgent(scripted_reply("Hello there", "conv-1"), stateful=False)
+    runner = make(runners, world, agent, transcript_collection="transcript")
+
+    await drain(await start(runner, world, "hi"))
+    await drain(await start(runner, world, "and again"))
+
+    assert agent.calls[0].transcript == ()
+    assert [(e.role, e.text) for e in agent.calls[1].transcript] == [("user", "hi"), ("assistant", "Hello there")]
+    items = (await world.state())["transcript"]
+    assert [(i["conversation_ref"], i["role"], i["text"]) for i in items] == [
+        ("conv-1", "user", "hi"),
+        ("conv-1", "assistant", "Hello there"),
+        ("conv-1", "user", "and again"),
+        ("conv-1", "assistant", "Hello there"),
+    ]
+
+
+async def test_a_stateful_agent_gets_no_transcript_and_writes_none(world, runners):
+    agent = FakeAgent(scripted_reply("Hi"))
+    runner = make(runners, world, agent, transcript_collection="transcript")
+    await drain(await start(runner, world))
+    await drain(await start(runner, world))
+    assert agent.calls[1].transcript == () and (await world.state())["transcript"] == []
+
+
+async def test_a_failed_turn_writes_no_transcript(world, runners):
+    agent = FakeAgent([ReplyDelta(text="x"), ErrorEvent(code="agent_failed", message="no")], stateful=False)
+    await drain(await start(make(runners, world, agent, transcript_collection="transcript"), world))
+    assert (await world.state())["transcript"] == []
+
+
+async def test_a_stateless_agent_needs_a_transcript_collection(world, runners):
+    runner = make(runners, world, FakeAgent(scripted_reply("x"), stateful=False))
+    with pytest.raises(TranscriptNotConfiguredError):
+        await start(runner, world)
+    assert await world.runs() == []
+
+
+# --- who may write the records ----------------------------------------------------------------------
+
+
+async def test_an_agent_cannot_write_or_finish_run_records(world, runners):
+    stream = await start(make(runners, world, FakeAgent([Hang()])), world)
+    agent_ctx = OpContext(principal=AGENT, op_id=uuid.uuid4().hex)
+    with pytest.raises(GuardFailedError):
+        await world.service.call_verb(
+            "room",
+            world.room,
+            "finish_turn_run",
+            agent_ctx,
+            collection="runs",
+            item_id=stream.run_id,
+            args={"status": "completed"},
+        )
+    with pytest.raises(GuardFailedError):
+        await world.service.call_verb(
+            "room", world.room, "start_turn_run", agent_ctx, args={"agent": "x", "started_by": "y"}
+        )
+    with pytest.raises(GuardFailedError):
+        await world.service.call_verb(
+            "room",
+            world.room,
+            "append_transcript",
+            agent_ctx,
+            args={"conversation_ref": "c", "run_id": "r", "entries": [{"role": "user", "text": "forged"}]},
+        )
+
+
+# --- subscribe --------------------------------------------------------------------------------------
+
+
+async def test_subscribers_see_every_event_of_every_turn_on_the_aggregate(world, runners):
+    runner = make(runners, world, FakeAgent(scripted_reply("Hello there")))
+    seen = []
+    async with runner.subscribe("room", world.room) as sub, runner.subscribe("room", "elsewhere") as unrelated:
+        stream = await start(runner, world)
+        async for envelope in sub:
+            seen.append(envelope)
+            if envelope.event.type == "turn_ended":
+                break
+        assert unrelated._queue.empty()
+    assert {e.run_id for e in seen} == {stream.run_id}
+    assert types_of([e.event for e in seen]) == ["turn_started", "reply_delta", "reply_delta", "done", "turn_ended"]
+
+
+async def test_the_terminal_event_arrives_after_the_lock_is_released(world, runners):
+    runner = make(runners, world, FakeAgent(scripted_reply("ok")))
+    stream = await start(runner, world)
+    async for event in stream:
+        if event.type == "done":
+            second = await start(runner, world, "next")  # a client reacting to done may start at once
+            break
+    await drain(second)
+
+
+# --- logs -------------------------------------------------------------------------------------------
+
+
+async def test_no_credential_prompt_or_reply_reaches_the_log(world, runners, caplog):
+    agent = FakeAgent([CallTool("add_note", {"title": "t"}), *scripted_reply("a distinctive reply")])
+    with caplog.at_level(logging.DEBUG):
+        await drain(await start(make(runners, world, agent), world, "a distinctive prompt"))
+    assert world.surface.tokens_seen, "the tool ran with a credential"
+    for secret in [*world.surface.tokens_seen, KEY.get_secret_value(), "a distinctive prompt", "a distinctive reply"]:
+        assert secret not in caplog.text
+
+
+# --- wiring errors ----------------------------------------------------------------------------------
+
+
+async def test_the_runner_refuses_a_lock_that_cannot_renew(world):
+    plain = DomainService(domain, world.store, AllowAllAuthorizer(), clock=world.clock, turn_lock=InMemoryTurnLock())
+    with pytest.raises(TurnConfigError):
+        TurnRunner(
+            plain,
+            agent=FakeAgent([]),
+            credentials=world.credentials,
+            tools=world.surface,
+            system_principal=SYSTEM,
+        )
+
+
+async def test_the_runner_refuses_a_non_system_principal_and_a_remote_agent_without_an_endpoint(world):
+    with pytest.raises(TurnConfigError):
+        TurnRunner(
+            world.service,
+            agent=FakeAgent([]),
+            credentials=world.credentials,
+            tools=world.surface,
+            system_principal=OWNER,
+        )
+
+    class NoEndpoint(NotesSurface):
+        endpoint = None
+
+    with pytest.raises(TurnConfigError):
+        TurnRunner(
+            world.service,
+            agent=FakeAgent([], tool_mode="remote"),
+            credentials=world.credentials,
+            tools=NoEndpoint(world.service, world.credentials),
+            system_principal=SYSTEM,
+        )
+
+
+async def test_a_closed_runner_starts_nothing(world):
+    runner = world.runner(FakeAgent(scripted_reply("x")))
+    await runner.aclose()
+    with pytest.raises(TurnConfigError):
+        await start(runner, world)
