@@ -21,9 +21,11 @@ from agent_kit.port import (
     AgentErrorCode,
     AgentPortError,
     AggregateRef,
+    CredentialRefusedError,
     Done,
     ErrorEvent,
     InlineTools,
+    RefusalReason,
     RemoteTools,
     ReplyDelta,
     ToolAccess,
@@ -31,6 +33,7 @@ from agent_kit.port import (
     ToolDefinition,
     ToolResult,
     TranscriptEntry,
+    TurnClaims,
     TurnCredential,
     TurnCredentials,
     TurnInput,
@@ -86,8 +89,10 @@ class ToolSurface(Protocol):
 
     def definitions(self, role: str) -> Sequence[ToolDefinition]: ...
 
-    async def execute(self, credential: SecretStr, call: ToolCall) -> ToolResult:
-        """Run one tool call as the credential's principal. Never raises for a refused or failed call."""
+    async def execute(self, claims: TurnClaims, call: ToolCall) -> ToolResult:
+        """Run one tool call as `claims.principal()`. `claims` come from `TurnRunner.authenticate`: the signature,
+        expiry, aggregate and the run's liveness are already checked, so an implementation has nothing to
+        verify. Never raises for a refused or failed call."""
         ...
 
 
@@ -197,6 +202,8 @@ class _Turn:
     in_flight: int = 0
     """Tool calls running now."""
     lost: bool = False
+    over: bool = False
+    """The turn has ended or is ending: its credential is dead and inline tool calls are refused."""
 
 
 class TurnRunner:
@@ -225,7 +232,8 @@ class TurnRunner:
         self._lock: RenewableTurnLock = service.turn_lock
         self._hub: dict[tuple[str, str], set[Subscription]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
-        self._streams: set[TurnStream] = set()
+        self._turns: dict[str, _Turn] = {}
+        """Turns running in this process, by run id. Pruned when a turn ends."""
         self._closed = False
 
     # --- public ---------------------------------------------------------------------------------
@@ -261,12 +269,13 @@ class TurnRunner:
             transcript = () if self.agent.stateful else self._transcript(state, ref)
             stream = TurnStream(run_id)
             running = _Turn(type_name, aggregate_id, run_id, held, stream)
-            tools = self._tool_access(running, credential)
+            tools = self._tool_access(running, credential, AggregateRef(type=type_name, id=aggregate_id))
             self._emit(running, TurnStarted(run_id=run_id, conversation_ref=ref))
             task = asyncio.create_task(self._drive(running, principal, turn, ref, tools, transcript))
             self._tasks.add(task)
-            self._streams.add(stream)
+            self._turns[run_id] = running
             task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(lambda _: self._turns.pop(run_id, None))
             started = True
             return stream
         finally:
@@ -294,6 +303,29 @@ class TurnRunner:
                 await self._lock.release(held.key, held.token)
         return reclaimed
 
+    async def authenticate(self, credential: str | SecretStr | None, *, aggregate: AggregateRef) -> TurnClaims:
+        """The one place a turn credential is checked. The credential port verifies signature, expiry and that it
+        is for `aggregate`; this adds liveness: the credential is accepted only while its run record is `running`
+        and the turn has not ended or lost its lock in this process. A completed, failed, stalled or abandoned
+        run's credential is refused at once. Raises `CredentialRefusedError`. Every route that takes a credential
+        (the HTTP and MCP auth dependency) and the inline tool executor go through here."""
+        claims = await self.credentials.verify(credential, aggregate=aggregate)
+        turn = self._turns.get(claims.run_id)
+        if turn is not None and (turn.over or turn.lost):
+            raise self._refuse(RefusalReason.run_ended)
+        state = (await self.service.get(aggregate.type, aggregate.id, self.system_principal)).aggregate
+        record = next((i for i in state.get(self.config.runs_collection, []) if i["id"] == claims.run_id), None)
+        if record is None:
+            raise self._refuse(RefusalReason.wrong_run)
+        if record.get("status") != "running":
+            raise self._refuse(RefusalReason.run_ended)
+        return claims
+
+    @staticmethod
+    def _refuse(reason: RefusalReason) -> CredentialRefusedError:
+        logger.warning("turn credential refused: %s", reason.value)
+        return CredentialRefusedError(reason)
+
     def subscribe(self, type_name: str, aggregate_id: str) -> Subscription:
         """Every turn event on this aggregate from now on. The caller has already checked read access."""
         return Subscription(self._hub, (type_name, aggregate_id))
@@ -302,12 +334,16 @@ class TurnRunner:
         """Stop the runner as a crash would: running turns are cancelled, their records stay `running` and the
         lock lapses, so `reclaim_stalled` (or the next `start`) fails them."""
         self._closed = True
+        running_turns = list(self._turns.values())
+        for running in running_turns:
+            running.over = True
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for stream in self._streams:
-            stream._abandon()
+        for running in running_turns:
+            running.stream._abandon()
+        self._turns.clear()
         for subscribers in list(self._hub.values()):
             for subscriber in list(subscribers):
                 subscriber.close()
@@ -368,8 +404,10 @@ class TurnRunner:
                     reply.append(item.text)
                 self._emit(turn, item)
         except asyncio.CancelledError:
+            turn.over = True
             await self._stop_producer(producer, turn)
             raise
+        turn.over = True  # from here the credential is dead, even if the producer ignores its cancellation
         await self._stop_producer(producer, turn)
         if turn.lost and error_code is None:
             status, error_code = "failed", LOCK_LOST
@@ -423,7 +461,7 @@ class TurnRunner:
 
     # --- tools and heartbeat --------------------------------------------------------------------
 
-    def _tool_access(self, turn: _Turn, credential: TurnCredential) -> ToolAccess:
+    def _tool_access(self, turn: _Turn, credential: TurnCredential, aggregate: AggregateRef) -> ToolAccess:
         if self.agent.tool_mode == "remote":
             endpoint = self.tools.endpoint
             if not endpoint:
@@ -433,10 +471,25 @@ class TurnRunner:
         deadline = self.config.tool_deadline.total_seconds()
 
         async def execute(call: ToolCall) -> ToolResult:
-            turn.in_flight += 1
-            await self._touch(turn)
+            refused = ToolResult(
+                content={"error": {"code": "credential_refused", "message": "credential refused"}}, is_error=True
+            )
             try:
-                return await asyncio.wait_for(self.tools.execute(credential.token, call), deadline)
+                claims = await self.authenticate(credential.token, aggregate=aggregate)
+            except CredentialRefusedError:
+                return refused
+            except DomainError:
+                logger.exception("could not check the credential of run %s", turn.run_id)
+                return ToolResult(
+                    content={"error": {"code": "tool_unavailable", "message": "the tool is unavailable"}},
+                    is_error=True,
+                )
+            turn.in_flight += 1
+            try:
+                await self._touch(turn)
+                if turn.lost:
+                    return refused
+                return await asyncio.wait_for(self.tools.execute(claims, call), deadline)
             except TimeoutError:
                 logger.warning("tool %s timed out in run %s", call.name, turn.run_id)
                 return ToolResult(
