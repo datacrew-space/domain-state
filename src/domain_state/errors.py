@@ -128,6 +128,11 @@ class DependencyUnavailableError(DomainError):
     retryable = True
 
 
+class TurnLockNotInspectableError(TypeError):
+    """`DomainService.turn_holder` was asked of a service whose `turn_lock` cannot say who holds a key (no
+    `holder`). A configuration error, not a request failure, so it is not a `DomainError`."""
+
+
 class GuardFailedError(DomainError):
     """Raised by a guard's check. The service fills `guard` with the guard's name when the check left it blank."""
 

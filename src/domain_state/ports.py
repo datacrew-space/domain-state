@@ -202,6 +202,16 @@ class TurnLock(Protocol):
     async def release(self, key: str, token: str) -> None: ...
 
 
+@runtime_checkable
+class InspectableTurnLock(TurnLock, Protocol):
+    """A `TurnLock` that can also say who holds a key, for `DomainService.turn_holder`."""
+
+    async def holder(self, key: str, *, now: datetime) -> str | None:
+        """The token currently holding `key`, or None when it is free or its expiry has passed. A read only: it
+        never takes, moves or frees the lock."""
+        ...
+
+
 class Clock(Protocol):
     def now(self) -> datetime: ...
 
