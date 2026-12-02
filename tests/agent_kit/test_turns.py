@@ -891,3 +891,27 @@ async def test_a_subscriber_that_falls_too_far_behind_is_dropped(world, runners)
 
 async def _collect(subscription) -> list:
     return [envelope async for envelope in subscription]
+
+
+# --- the lock lapses before the watchdog fires -----------------------------------------------------------
+
+
+async def test_a_stalled_turn_whose_lock_already_lapsed_does_not_disturb_the_next_holder(world, runners):
+    """The lock runs on the injected clock and the watchdog on loop time. Here the clock jumps past the lock's
+    expiry while the agent is silent: another process takes the aggregate and stalls the dead run, and only then
+    does the first runner's watchdog fire. It must end its own turn without touching the new holder's lock."""
+    first = make(runners, world, FakeAgent([Hang()]), heartbeat_limit=timedelta(milliseconds=150))
+    stalled = await start(first, world)
+    world.clock.advance(seconds=121)  # the lock lapsed, though the watchdog has not fired yet
+
+    process = world.fresh_process()
+    second = make(runners, process, FakeAgent([Hang()]))
+    taken_over = await start(second, process)  # takes the lapsed lock, stalls the first run
+
+    result = await ended(stalled)
+    assert (result.status, result.error_code) == ("failed", STALLED)
+    runs = {r["id"]: r for r in await world.runs()}
+    assert (runs[stalled.run_id]["status"], runs[stalled.run_id]["error_code"]) == ("failed", STALLED)
+    assert runs[taken_over.run_id]["status"] == "running"
+    with pytest.raises(TurnInProgressError):
+        await start(make(runners, world, FakeAgent(scripted_reply("x"))), world)  # the new holder still holds it
