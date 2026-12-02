@@ -1,21 +1,67 @@
-# Pre-commit hooks for domain-state
-# Install: pip install -e ".[dev]" && pre-commit install
-# Run all: pre-commit run --all-files
+# Base pre-commit config for Python repositories. Copy it to `.pre-commit-config.yaml` and edit the
+# marked slots. pre-commit cannot include another file, so this is a scaffold, not an import.
+# Install once per clone:  pre-commit install --hook-type pre-commit --hook-type commit-msg
+# See docs/python-ci.md.
+default_install_hook_types: [pre-commit, commit-msg]
+
+# VENDOR-EXCLUDE SLOT. A top-level `exclude` applies to every hook below. Vendored or third-party
+# code is copied byte for byte (often with a hash manifest), so no hook may rewrite it: end-of-file,
+# whitespace, line-ending and ruff fixers would all change the bytes. Extend the alternation for other
+# directories, e.g. '(^|/)(vendor|third_party|generated)/'.
+exclude: '(^|/)(vendor|third_party)/'
 
 repos:
-  # ============================================
-  # BLOCKING HOOKS - These will FAIL the commit
-  # ============================================
-
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: '\.patch$'
+      - id: end-of-file-fixer
+        exclude: '\.patch$'
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: [--maxkb=1000]
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.5 # keep equal to the ruff version in the project's dev dependencies
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        # Create the baseline once with:  uvx detect-secrets scan > .secrets.baseline
+        # Workflow files ARE scanned: a hardcoded token in a workflow is a common mistake. Only lines
+        # that pin a commit SHA (an action ref or tooling-ref) are skipped, because the entropy plugins
+        # flag those and every SHA bump would otherwise break a baseline entry.
+        args:
+          - --baseline
+          - .secrets.baseline
+          - --exclude-lines
+          - '^\s*(-\s*)?(uses|tooling-ref):\s*\S*[0-9a-f]{40}'
+        exclude: '(^|/)(uv\.lock|\.secrets\.baseline)$'
+  # No uv-lock hook: this library has no committed uv.lock (it is gitignored on purpose).
   - repo: local
     hooks:
       - id: block-env-files
         name: Block .env files
-        entry: 'env files are blocked - use .env.example instead'
         language: fail
-        files: '\.env$|\.env\.[a-zA-Z0-9]+$'
-        exclude: '\.env\.example$|\.env\..*\.example$'
-
+        entry: env files are blocked, use .env.example instead
+        files: '(^|/)\.env(\.[A-Za-z0-9_-]+)?$'
+        exclude: '\.(example|sample)$'
+      # Hooks below were in this repository before it adopted the shared base; kept as they were.
       - id: block-secret-files
         name: Block secret files
         entry: 'secret/key/pem files are blocked'
@@ -42,30 +88,3 @@ repos:
         language: pygrep
         types: [text]
         exclude: '\.example$|\.md$|\.pre-commit-config\.yaml$'
-
-  # ============================================
-  # STANDARD HOOKS
-  # ============================================
-
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
-    hooks:
-      - id: check-added-large-files
-        args: ['--maxkb=1000']
-      - id: check-yaml
-      - id: check-toml
-      - id: end-of-file-fixer
-      - id: trailing-whitespace
-      - id: check-merge-conflict
-      - id: check-case-conflict
-      - id: detect-private-key
-      - id: mixed-line-ending
-        args: ['--fix=lf']
-
-  # Python linting + formatting
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.5
-    hooks:
-      - id: ruff
-        args: ['--fix']
-      - id: ruff-format
