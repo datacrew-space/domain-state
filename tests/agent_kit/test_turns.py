@@ -856,6 +856,12 @@ class HangingLock(RenewableInMemoryTurnLock):
 
     hang_renew = False
     hang_release = False
+    hang_holder = False
+
+    async def holder(self, key, *, now):
+        if self.hang_holder:
+            await asyncio.Event().wait()
+        return await super().holder(key, now=now)
 
     async def renew(self, key, token, *, ttl, now):
         if self.hang_renew:
@@ -991,10 +997,9 @@ async def test_the_end_write_is_retried_once_before_the_turn_is_called_unrecorde
     assert (run["status"], run["conversation_ref"]) == ("completed", "conv-1")
 
 
-async def test_an_unrecorded_end_is_refused_elsewhere_once_the_record_is_failed(world, runners):
-    """What bounds the cross-process window: another process accepts the credential while the record says
-    `running`, and refuses it as soon as anything fails that record (a sweep naming the aggregate, or the next
-    `start`). Both are possible at once because the owner released the lock."""
+async def test_an_unrecorded_end_is_refused_elsewhere_at_once_because_the_lock_is_free(world, runners):
+    """The record still says `running`, but the owner released the lock, so another process refuses the credential
+    immediately (#55): it asks the lock, not just the record."""
     BrokenEnd(world, "raise")
     captured = {}
 
@@ -1005,11 +1010,53 @@ async def test_an_unrecorded_end_is_refused_elsewhere_once_the_record_is_failed(
     stream = await start(runner, world)
     result = await ended(stream)
     assert result.error_code == END_UNRECORDED
+    assert [r["status"] for r in await world.runs()] == ["running"]
     process = world.fresh_process()
     other = make(runners, process, FakeAgent(scripted_reply("x")))
-    assert (await other.authenticate(captured["token"], aggregate=room_ref(process))).run_id == stream.run_id
-    assert await other.reclaim_stalled([("room", world.room)]) == [stream.run_id]
     assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+
+
+async def test_a_credential_is_refused_when_the_lock_lapsed_though_the_record_says_running(world, runners):
+    """A dead owner: nothing renews the lock, it lapses, the record is never written. Once the lock is free the
+    credential is refused by every process, with no sweep needed."""
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    dead = world.runner(FakeAgent([Callback(grab), Hang()], tool_mode="remote"))
+    await start(dead, world)
+    await asyncio.sleep(0)
+    await dead.aclose()
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("x")))
+    assert (await other.authenticate(captured["token"], aggregate=room_ref(process))).run_id
+    world.clock.advance(seconds=121)  # the heartbeat limit: the lock lapses
+    assert [r["status"] for r in await world.runs()] == ["running"]
+    assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+
+
+async def test_a_lock_backend_that_hangs_on_the_holder_query_does_not_accept(world, runners):
+    hung, lock = hung_world(world)
+    captured = {}
+    got = asyncio.Event()
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+        got.set()
+
+    runner = make(
+        runners,
+        hung,
+        FakeAgent([Callback(grab), Hang()], tool_mode="remote"),
+        store_deadline=timedelta(milliseconds=50),
+    )
+    await start(runner, hung)
+    await asyncio.wait_for(got.wait(), TIMEOUT)
+    assert (await runner.authenticate(captured["token"], aggregate=room_ref(hung))).run_id
+    lock.hang_holder = True
+    with pytest.raises(TimeoutError):
+        await runner.authenticate(captured["token"], aggregate=room_ref(hung))
 
 
 # --- no window while the producer is being stopped (N2) ------------------------------------------------

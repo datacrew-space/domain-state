@@ -385,7 +385,17 @@ class TurnRunner:
             raise self._refuse(RefusalReason.wrong_run)
         if record.get("status") != "running":
             raise self._refuse(RefusalReason.run_ended)
+        key = self._lock_key(aggregate)
+        if await self._within(self._lock.holder(key, now=self.service.clock.now())) is None:
+            # The record still says running but no turn holds the aggregate: its end could not be recorded, or
+            # its owner died and the lock lapsed. Refused in every process, with no sweep needed.
+            raise self._refuse(RefusalReason.run_ended)
         return claims
+
+    def _lock_key(self, aggregate: AggregateRef) -> str:
+        """The key `DomainService.begin_turn` locks an aggregate under (`<type name>:<id>`); the service exposes
+        it only on the `Turn` it returns, and a process that does not own the turn has none."""
+        return f"{self.service.domain.type(aggregate.type).name}:{aggregate.id}"
 
     @staticmethod
     def _refuse(reason: RefusalReason) -> CredentialRefusedError:
