@@ -22,6 +22,9 @@ dev = [
     "ruff>=0.15.20",
 ]
 
+[project.scripts]
+agent-kit-new = "agent_kit.instantiate:main"
+
 [project.entry-points."agent_kit.agents"]
 openai_compatible = "agent_kit.plugins.openai_compatible:build"
 

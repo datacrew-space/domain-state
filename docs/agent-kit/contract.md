@@ -17,7 +17,7 @@ src/agent_kit/
   tools/                 tool definitions derived from the served API description; AppToolSurface (in process)
   http/                  turn credential dependency, the agent app and the user app, turn routes and stream
   plugins/               (later layer) openai_compatible (inline), letta (remote)
-templates/server/        (later layer) the server template, outside the import packages
+templates/server/        the server template, shipped as package data; `instantiate.py` copies it into a new app
 ```
 
 Dependency direction: `agent_kit` imports `domain_state`; `agent_kit.turns` imports `agent_kit.port`; plugins import only `agent_kit.port` (and `agent_kit.testing` in their tests). Python 3.11 is the floor today; code is also valid on 3.13.
@@ -240,7 +240,7 @@ A person who cannot read the aggregate gets 404 before streaming and no subscrip
 
 ## 8. Not decided here
 
-- Letta, Claude Code and Hermes plugin specifics, MCP serialisation, the template layout and the instantiate command: later layers.
+- Letta, Claude Code and Hermes plugin specifics, MCP serialisation: later layers.
 - Credential refresh for turns longer than `credential_ttl`; a persistent index of active turns for fleet-wide `reclaim_stalled`; user-initiated cancel. Each is deferred, not forbidden.
 
 ## 9. Plugin: `openai_compatible` (inline, stateless; `agent_kit.plugins`)
@@ -273,3 +273,17 @@ Departures from `docs/spec.md` made while building the baseline, recorded here a
 - **The time bound needs a sweep (N4).** The contract's bound on an ended-but-unrecorded run holds only when the host sweeps the aggregate with `reclaim_stalled` or starts another turn on it; otherwise it is the credential's ttl. The sweep waits for the lock, so a dead owner's window is the longer of `heartbeat_limit` and `tool_deadline`, plus the sweep interval.
 - **`authenticate` has a deadline throughout (N5).** `credentials.verify` runs under `store_deadline`, so a remote signer that hangs gives `TimeoutError` (503), not a hung request.
 - **A credential is refused once its lock is free, in every process (#55).** `RenewableTurnLock` gains `holder(key, *, now) -> str | None` (the token holding an unexpired lock, else None; a read, never a take). `TurnRunner.authenticate` calls it after the record check, under `store_deadline`, and refuses with `run_ended` when nobody holds the aggregate. This supersedes the cross-process bounds in the two entries above (N1, N4): an unrecorded end, or a dead owner whose lock lapsed, is refused elsewhere at once, not at the next sweep or at expiry; the sweep still fails the record. A lock backend that does not answer within `store_deadline` raises `TimeoutError`, it never accepts. `agent_kit.testing.locks.make_renewable_lock_contract_tests` is the suite a host lock runs.
+
+## 10. Template and instantiate command (#48)
+
+`python -m agent_kit.instantiate <directory> [--name NAME] [--domain-state REQUIREMENT]` (also the script `agent-kit-new`) copies `src/agent_kit/templates/server/` into an empty or new directory. It refuses a directory that holds anything, including a hidden entry, and checks the name and requirement before it writes the first file. The template is inside the wheel (the earlier plan of a `templates/server/` directory beside the packages would not ship); its dotfiles are stored as `gitignore` and `env.example`.
+
+The app has one domain (`app/domain.py`), a SQLite store, the user and agent apps from `agent_kit.http`, a page that drives one turn, and tests including the conformance suite and a real-browser run against a fake OpenAI-compatible endpoint. It names no host of ours and no package index; `tests/agent_kit/test_template_hygiene.py` greps an instantiated app for that.
+
+Decisions:
+
+- The agent plugin is a setting (`APP_AGENT_PLUGIN`, `APP_AGENT_SETTINGS`), looked up by `load_agent`; an unknown name stops the start and lists the installed plugins. The default is `openai_compatible` at a local endpoint.
+- Identity is a port in the app (`IdentityProvider.authenticate(token) -> Identity`), chosen by `APP_AUTH` from the entry-point group `app.identity`. Core imports no auth library. `APP_AUTH` has no default: an unset or empty value stops the start, so the development issuer is never active by accident. `local` is a development issuer (PyJWT, RS256, a key made at start, served as a key set; it logs a warning at start, and `/local/token` answers only a direct loopback caller whose `Host` header is `localhost`, `127.0.0.1` or `[::1]`); `dc-auth` verifies a real issuer's tokens and is an optional extra whose import lives in `app/identity_dcauth.py` alone.
+- Identity uses no email. Scope and actor id both derive from the token's immutable user id (`sub`; for dc-auth its `user_id`), because an address can be reassigned and its next holder would inherit the earlier holder's records. A user id that is blank, not text or email-like (NFKC-normalised, so a fullwidth `@` counts) is refused with the uniform 401, an email-valued `sub` included, on purpose; a claims object with `user_id_immutable` (dc-auth 0.4.0) must have it true. The local issuer's optional `tenant` claim, held to the same rules, lets several subjects share a tenancy; with `dc-auth` a credential shares a person's scope only when its `sub` equals the person's access-token `user_id`. The scope is carried by a `ScopedPrincipal` made from each request's verified token, with no shared map, so concurrent requests of one subject holding tokens for two tenants cannot cross. The per-turn credential (section 5) stays separate and bypasses the scope check because it is bound to one aggregate, user and run.
+- `StartTurnRequest` accepts and ignores `base_version`, and the access check on turn start now runs before the body is validated, so a caller who may not see the aggregate gets 404 whatever the body (conformance check C08).
+- Not in the template: Postgres, MCP, a remote plugin, `reclaim_stalled` at startup, deployment files.

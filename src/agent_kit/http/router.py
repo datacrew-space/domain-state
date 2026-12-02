@@ -18,7 +18,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from agent_kit.port import TurnAction, TurnInput
 from agent_kit.turns import TurnEnded, TurnRunner, TurnStarted
@@ -43,16 +43,17 @@ class StartTurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     op_id: str | None = Field(default=None, min_length=1, description="Retry key; reuse it only to retry this start.")
+    base_version: int | None = Field(
+        default=None,
+        ge=0,
+        description="Accepted so every mutation takes the same envelope, and ignored: the turn lock, not a version, "
+        "keeps two turns off one aggregate.",
+    )
     text: str | None = Field(default=None, min_length=1)
     actions: list[TurnAction] = Field(default_factory=list)
     conversation_ref: str | None = Field(
         default=None, min_length=1, description="Continue this conversation; by default the latest one."
     )
-
-    @model_validator(mode="after")
-    def _is_a_turn(self) -> "StartTurnRequest":
-        TurnInput(text=self.text, actions=self.actions)  # one definition of "a turn needs something"
-        return self
 
 
 class TurnStartedResponse(BaseModel):
@@ -152,11 +153,19 @@ def _start_route(
                 "only to retry the same start.",
             )
         try:
+            # Who may see the aggregate is decided first, so a caller that may not gets a 404 whatever it sent.
+            await _within(runner, runner.service.outline(name, aggregate_id, principal))
+            try:
+                turn = TurnInput(text=body.text, actions=body.actions)  # one definition of "a turn needs something"
+            except ValueError as err:
+                raise ValidationFailedError(
+                    "a turn needs text, actions, or both", field="text", hint="Send text, actions, or both."
+                ) from err
             stream = await runner.start(
                 name,
                 aggregate_id,
                 principal,
-                TurnInput(text=body.text, actions=body.actions),
+                turn,
                 conversation_ref=body.conversation_ref,
                 op_id=op_id,
             )
