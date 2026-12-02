@@ -14,6 +14,7 @@ from agent_kit.turns.records import (
 )
 from agent_kit.turns.runner import (
     AGENT_FAILED,
+    END_UNRECORDED,
     LOCK_LOST,
     STALLED,
     Subscription,
@@ -28,6 +29,7 @@ from agent_kit.turns.runner import (
 
 __all__ = [
     "AGENT_FAILED",
+    "END_UNRECORDED",
     "LOCK_LOST",
     "STALLED",
     "TURN_KIND",

@@ -31,6 +31,7 @@ from agent_kit.port import (
 )
 from agent_kit.testing import Callback, CallTool, FakeAgent, Hang, Raise, scripted_reply
 from agent_kit.turns import (
+    END_UNRECORDED,
     LOCK_LOST,
     STALLED,
     RenewableInMemoryTurnLock,
@@ -42,7 +43,7 @@ from agent_kit.turns import (
     TurnRunner,
     TurnStream,
 )
-from domain_state.errors import GuardFailedError, NotFoundError, TurnInProgressError
+from domain_state.errors import DomainError, GuardFailedError, NotFoundError, TurnInProgressError
 from domain_state.ops import OpContext
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
@@ -700,40 +701,91 @@ async def test_a_failed_or_stalled_runs_credential_is_refused_at_once(world, run
     assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
 
 
+class StoppedEnd:
+    """Makes writing a run's end hang until released: the window between a turn being over and its record saying so."""
+
+    def __init__(self, world: World) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        real = world.service.call_verb
+
+        async def call_verb(type_name, aggregate_id, verb, *args, **kwargs):
+            if verb == "finish_turn_run":
+                self.started.set()
+                await self.release.wait()
+            return await real(type_name, aggregate_id, verb, *args, **kwargs)
+
+        world.service.call_verb = call_verb
+
+
+class Stubborn:
+    """An inline agent that swallows its cancellation and keeps its tools until told to stop."""
+
+    name = "stubborn"
+    stateful = True
+    tool_mode: Literal["inline", "remote"] = "inline"
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.tools: ToolAccess | None = None
+
+    async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
+        self.tools = tools
+        yield ReplyDelta(text="a")
+        while not self.release.is_set():
+            try:
+                await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                continue  # swallows the runner's cancellation and carries on
+        yield Done(conversation_ref="c")
+
+
 async def test_a_producer_that_ignores_cancellation_loses_its_credential(world, runners):
-    release = asyncio.Event()
-    seen = {}
+    """While the end is not yet on record the lock is still held and renews, and the record says `running`: only the
+    runner's own knowledge that the turn is over stops the agent's inline tools."""
+    end = StoppedEnd(world)
+    agent = Stubborn()
+    runner = make(
+        runners, world, agent, heartbeat_limit=timedelta(milliseconds=60), close_deadline=timedelta(milliseconds=20)
+    )
+    stream = await start(runner, world)
+    await asyncio.wait_for(end.started.wait(), TIMEOUT)
+    assert [r["status"] for r in await world.runs()] == ["running"]
+    try:
+        during = await agent.tools.execute(ToolCall(call_id="1", name="add_note", arguments={"title": "during"}))
+    finally:
+        end.release.set()
+    assert during.is_error and during.content["error"]["code"] == "credential_refused"
+    assert (await ended(stream)).error_code == STALLED
+    try:
+        late = await agent.tools.execute(ToolCall(call_id="2", name="add_note", arguments={"title": "late"}))
+    finally:
+        agent.release.set()
+    assert late.is_error and late.content["error"]["code"] == "credential_refused"
+    assert (await world.state())["notes"] == []
 
-    class Stubborn:
-        name = "stubborn"
-        stateful = True
-        tool_mode: Literal["inline", "remote"] = "inline"
 
-        async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
-            yield ReplyDelta(text="a")
-            while not release.is_set():
-                try:
-                    await asyncio.sleep(0.01)
-                    seen["tools"] = tools
-                except asyncio.CancelledError:
-                    continue  # swallows the runner's cancellation and carries on
-            yield Done(conversation_ref="c")
+async def test_authenticate_refuses_a_turn_that_is_over_before_its_end_is_recorded(world, runners):
+    """The in-process `over` guard alone: the record still says `running` and the lock still renews."""
+    end = StoppedEnd(world)
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
 
     runner = make(
         runners,
         world,
-        Stubborn(),
+        FakeAgent([Callback(grab), Hang()], tool_mode="remote"),
         heartbeat_limit=timedelta(milliseconds=60),
-        close_deadline=timedelta(milliseconds=20),
     )
-    result = await ended(await start(runner, world))
-    assert result.error_code == STALLED
+    stream = await start(runner, world)
+    await asyncio.wait_for(end.started.wait(), TIMEOUT)
     try:
-        late = await seen["tools"].execute(ToolCall(call_id="1", name="add_note", arguments={"title": "late"}))
+        assert await refusal_of(runner, captured["token"], world) is RefusalReason.run_ended
     finally:
-        release.set()
-    assert late.is_error and late.content["error"]["code"] == "credential_refused"
-    assert (await world.state())["notes"] == []
+        end.release.set()
+    await ended(stream)
 
 
 async def test_inline_tools_are_refused_once_the_lock_is_lost(world, runners):
@@ -746,14 +798,14 @@ async def test_inline_tools_are_refused_once_the_lock_is_lost(world, runners):
 
         async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
             yield ReplyDelta(text="a")
+            await asyncio.sleep(0.05)  # the runner has taken the event and is waiting: nothing else touches the lock
             world.lock._held.clear()  # the lease is taken from under the turn, then the agent calls a tool
             seen["result"] = await tools.execute(ToolCall(call_id="1", name="add_note", arguments={"title": "x"}))
             yield Done(conversation_ref="c")
 
     result = await ended(await start(make(runners, world, LosesTheLock()), world))
     assert result.error_code == LOCK_LOST
-    if "result" in seen:  # on a slow store the turn can end before the call returns; either way nothing was written
-        assert seen["result"].is_error
+    assert seen["result"].is_error and seen["result"].content["error"]["code"] == "credential_refused"
     assert (await world.state())["notes"] == []
 
 
@@ -868,6 +920,155 @@ async def test_a_hung_transcript_write_fails_the_turn(world, runners):
     runner = make(runners, hung, agent, transcript_collection="transcript", store_deadline=timedelta(milliseconds=50))
     result = await ended(await start(runner, hung))
     assert (result.status, result.error_code) == ("failed", "transcript_write_failed")
+
+
+# --- an end the store cannot record is not a success (N1) ------------------------------------------------
+
+
+class BrokenEnd:
+    """Writing a run's end hangs or raises for `failures` attempts (None: until `heal()`), then works."""
+
+    def __init__(self, world: World, mode: Literal["hang", "raise"], failures: int | None = None) -> None:
+        self.mode, self.failures, self.attempts = mode, failures, 0
+        self.healed = False
+        real = world.service.call_verb
+
+        async def call_verb(type_name, aggregate_id, verb, *args, **kwargs):
+            if verb == "finish_turn_run" and not self.healed:
+                self.attempts += 1
+                if self.failures is None or self.attempts <= self.failures:
+                    if self.mode == "hang":
+                        await asyncio.Event().wait()
+                    raise DomainError("the store is down")
+            return await real(type_name, aggregate_id, verb, *args, **kwargs)
+
+        world.service.call_verb = call_verb
+
+    def heal(self) -> None:
+        self.healed = True
+
+
+@pytest.mark.parametrize("mode", ["hang", "raise"])
+async def test_an_end_the_store_cannot_record_is_not_reported_as_completed(world, runners, mode):
+    broken = BrokenEnd(world, mode)
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    runner = make(
+        runners,
+        world,
+        FakeAgent([Callback(grab), *scripted_reply("one")], tool_mode="remote"),
+        store_deadline=timedelta(milliseconds=50),
+    )
+    events = await drain(await start(runner, world))
+    result = events[-1]
+    assert (result.status, result.error_code, result.conversation_ref) == ("failed", END_UNRECORDED, None)
+    assert "done" not in types_of(events), "the agent's success is not forwarded when the end is not on record"
+    await asyncio.sleep(0)  # the turn is forgotten by the runner
+    assert runner._turns == {}
+
+    broken.heal()  # the store recovers; the record still says running
+    assert [r["status"] for r in await world.runs()] == ["running"]
+    assert await refusal_of(runner, captured["token"], world) is RefusalReason.run_ended
+    written = await world.surface.execute(
+        (await world.credentials.verify(captured["token"], aggregate=room_ref(world))),
+        ToolCall(call_id="1", name="add_note", arguments={"title": "after end"}),
+    )
+    assert not written.is_error, "the surface itself checks nothing: only authenticate stands in the way"
+    assert (await world.state())["notes"][0]["title"] == "after end"
+
+
+async def test_the_end_write_is_retried_once_before_the_turn_is_called_unrecorded(world, runners):
+    broken = BrokenEnd(world, "raise", failures=1)
+    runner = make(runners, world, FakeAgent(scripted_reply("one", "conv-1")))
+    result = await ended(await start(runner, world))
+    assert (result.status, result.conversation_ref) == ("completed", "conv-1")
+    assert broken.attempts == 2
+    [run] = await world.runs()
+    assert (run["status"], run["conversation_ref"]) == ("completed", "conv-1")
+
+
+async def test_an_unrecorded_end_is_refused_elsewhere_once_the_record_is_failed(world, runners):
+    """What bounds the cross-process window: another process accepts the credential while the record says
+    `running`, and refuses it as soon as anything fails that record (a sweep naming the aggregate, or the next
+    `start`). Both are possible at once because the owner released the lock."""
+    BrokenEnd(world, "raise")
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    runner = make(runners, world, FakeAgent([Callback(grab), *scripted_reply("one")], tool_mode="remote"))
+    stream = await start(runner, world)
+    result = await ended(stream)
+    assert result.error_code == END_UNRECORDED
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("x")))
+    assert (await other.authenticate(captured["token"], aggregate=room_ref(process))).run_id == stream.run_id
+    assert await other.reclaim_stalled([("room", world.room)]) == [stream.run_id]
+    assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+
+
+# --- no window while the producer is being stopped (N2) ------------------------------------------------
+
+
+async def test_other_processes_refuse_the_credential_while_a_stubborn_producer_is_stopped(world, runners):
+    """The record is failed before the runner waits `close_deadline` for the agent to stop, so a second process
+    refuses the credential at once, not 10 s later."""
+    release = asyncio.Event()
+    captured = {}
+
+    class StubbornRemote:
+        name = "stubborn-remote"
+        stateful = True
+        tool_mode: Literal["inline", "remote"] = "remote"
+
+        async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
+            captured["token"] = tools.credential
+            yield ReplyDelta(text="a")
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    continue
+            yield Done(conversation_ref="c")
+
+    runner = make(
+        runners,
+        world,
+        StubbornRemote(),
+        heartbeat_limit=timedelta(milliseconds=60),
+        close_deadline=timedelta(seconds=2),
+    )
+    stream = await start(runner, world)
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("x")))
+    deadline = asyncio.get_running_loop().time() + 1
+    while [r["status"] for r in await world.runs()] == ["running"]:
+        assert asyncio.get_running_loop().time() < deadline, "the record was not failed before close_deadline"
+        await asyncio.sleep(0.01)
+    try:
+        assert not stream._finished.is_set(), "the runner is still waiting for the producer"
+        assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+    finally:
+        release.set()
+    assert (await ended(stream)).error_code == STALLED
+
+
+# --- the credential check has a deadline (N5) -----------------------------------------------------------
+
+
+async def test_a_credential_port_that_hangs_does_not_hang_authenticate(world, runners):
+    class HangingVerify(HmacTurnCredentials):
+        async def verify(self, credential, *, aggregate, run_id=None):
+            await asyncio.Event().wait()
+
+    runner = make(runners, world, FakeAgent(scripted_reply("x")), store_deadline=timedelta(milliseconds=50))
+    runner.credentials = HangingVerify(KEY, world.clock, agent_id="agent-kit", agent_role="agent:author")
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(runner.authenticate("ak1.a.b", aggregate=room_ref(world)), TIMEOUT)
 
 
 # --- housekeeping -----------------------------------------------------------------------------------------

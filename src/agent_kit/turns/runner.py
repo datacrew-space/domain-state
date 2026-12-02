@@ -11,8 +11,8 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
-from typing import Any, Protocol, Self, TypeVar
+from datetime import datetime, timedelta
+from typing import Any, Literal, Protocol, Self, TypeVar
 
 from pydantic import SecretStr
 
@@ -51,10 +51,14 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+EndWrite = Literal["recorded", "already_ended", "unrecorded"]
+"""How writing a run's end went: done, found already ended (by a reclaim elsewhere), or the store failed."""
+
 STALLED = "turn_stalled"
 LOCK_LOST = "turn_lock_lost"
 START_FAILED = "turn_start_failed"
 TRANSCRIPT_FAILED = "transcript_write_failed"
+END_UNRECORDED = "turn_end_unrecorded"
 AGENT_FAILED = "agent_failed"
 
 
@@ -224,6 +228,8 @@ class _Turn:
     run_id: str
     held: Turn
     stream: TurnStream
+    expires_at: datetime
+    """When the turn's credential expires."""
     queue: asyncio.Queue[Any] = field(default_factory=asyncio.Queue)
     last_activity: float = 0.0
     in_flight: int = 0
@@ -261,6 +267,9 @@ class TurnRunner:
         self._tasks: set[asyncio.Task[None]] = set()
         self._turns: dict[str, _Turn] = {}
         """Turns running in this process, by run id. Pruned when a turn ends."""
+        self._unrecorded: dict[str, datetime] = {}
+        """Runs of this process that ended but whose end the store would not record, so their record still says
+        `running`: run id -> when the credential expires. `authenticate` refuses them until then."""
         self._closed = False
 
     # --- public ---------------------------------------------------------------------------------
@@ -302,7 +311,7 @@ class TurnRunner:
             ref = conversation_ref or self._latest_ref(state)
             transcript = () if self.agent.stateful else self._transcript(state, ref)
             stream = TurnStream(run_id)
-            running = _Turn(type_name, aggregate_id, run_id, held, stream)
+            running = _Turn(type_name, aggregate_id, run_id, held, stream, credential.claims.expires_at)
             tools = self._tool_access(running, credential, AggregateRef(type=type_name, id=aggregate_id))
             self._emit(running, TurnStarted(run_id=run_id, conversation_ref=ref))
             task = asyncio.create_task(self._drive(running, principal, turn, ref, tools, transcript))
@@ -366,9 +375,9 @@ class TurnRunner:
         and the turn has not ended or lost its lock in this process. A completed, failed, stalled or abandoned
         run's credential is refused at once. Raises `CredentialRefusedError`. Every route that takes a credential
         (the HTTP and MCP auth dependency) and the inline tool executor go through here."""
-        claims = await self.credentials.verify(credential, aggregate=aggregate)
+        claims = await self._within(self.credentials.verify(credential, aggregate=aggregate))
         turn = self._turns.get(claims.run_id)
-        if turn is not None and (turn.over or turn.lost):
+        if (turn is not None and (turn.over or turn.lost)) or claims.run_id in self._unrecorded:
             raise self._refuse(RefusalReason.run_ended)
         state = (await self._within(self.service.get(aggregate.type, aggregate.id, self.system_principal))).aggregate
         record = next((i for i in state.get(self.config.runs_collection, []) if i["id"] == claims.run_id), None)
@@ -463,10 +472,11 @@ class TurnRunner:
                 self._emit(turn, item)
         except asyncio.CancelledError:
             turn.over = True
-            await self._stop_producer(producer, turn)
+            self._cancel_producer(producer)
+            await self._wait_for_producer(producer, turn)
             raise
         turn.over = True  # from here the credential is dead, even if the producer ignores its cancellation
-        await self._stop_producer(producer, turn)
+        self._cancel_producer(producer)  # signalled now; waited for only after the end is on record
         if turn.lost or error_code == LOCK_LOST:
             # Another holder may own the aggregate now: forward nothing of the agent's ending, keep no
             # conversation ref on the failed record and write no transcript.
@@ -477,7 +487,14 @@ class TurnRunner:
             wrote = await self._write_transcript(turn, principal, user_input, "".join(reply), ended_ref)
         if not wrote:
             status, error_code, ended_ref, terminal = "failed", TRANSCRIPT_FAILED, None, None
-        await self._finish_record(turn.type_name, turn.aggregate_id, turn.run_id, status, error_code, ended_ref)
+        written = await self._end_run(turn, status, error_code, ended_ref)
+        if written == "unrecorded":
+            # The turn is over but the record would not say so: another process still sees `running`. Do not
+            # tell the client it completed; this process refuses the credential until it expires.
+            self._remember_unrecorded(turn)
+            if status == "completed":
+                status, error_code, ended_ref, terminal = "failed", END_UNRECORDED, None, None
+        await self._wait_for_producer(producer, turn)
         await self._release(turn.held)
         # Only now may a client that sees the end start the next turn.
         for event in (terminal, relay_error):
@@ -511,10 +528,14 @@ class TurnRunner:
         error = task.exception()
         turn.queue.put_nowait(_END if error is None else _Crash(error))
 
-    async def _stop_producer(self, producer: asyncio.Task[None], turn: _Turn) -> None:
+    @staticmethod
+    def _cancel_producer(producer: asyncio.Task[None]) -> None:
+        if not producer.done():
+            producer.cancel()
+
+    async def _wait_for_producer(self, producer: asyncio.Task[None], turn: _Turn) -> None:
         if producer.done():
             return
-        producer.cancel()
         _, pending = await asyncio.wait({producer}, timeout=self.config.close_deadline.total_seconds())
         if pending:
             logger.warning("agent %s did not close within the deadline in run %s", self.agent.name, turn.run_id)
@@ -636,9 +657,9 @@ class TurnRunner:
         status: str,
         error_code: str | None,
         ref: str | None,
-    ) -> bool:
-        """End a run record. False when it could not be ended (already ended elsewhere, or the store failed);
-        either way the lock is the caller's to release."""
+    ) -> EndWrite:
+        """End a run record. `already_ended` when it was ended elsewhere, `unrecorded` when the store failed or
+        timed out; the lock is the caller's to release either way."""
         try:
             await self._within(
                 self.service.call_verb(
@@ -653,22 +674,36 @@ class TurnRunner:
             )
         except TimeoutError:
             logger.error("ending run %s timed out; it stays running until reclaimed", run_id)
-            return False
+            return "unrecorded"
         except TransitionNotAllowedError:
             logger.info("run %s was already ended elsewhere", run_id)
-            return False
+            return "already_ended"
         except DomainError:
             logger.exception("could not end run %s; it stays running until reclaimed", run_id)
-            return False
-        return True
+            return "unrecorded"
+        return "recorded"
+
+    async def _end_run(self, turn: _Turn, status: str, error_code: str | None, ref: str | None) -> EndWrite:
+        """Write the end of a turn's own run, retrying once (the operation id makes the retry idempotent)."""
+        written = await self._finish_record(turn.type_name, turn.aggregate_id, turn.run_id, status, error_code, ref)
+        if written == "unrecorded":
+            written = await self._finish_record(turn.type_name, turn.aggregate_id, turn.run_id, status, error_code, ref)
+        return written
+
+    def _remember_unrecorded(self, turn: _Turn) -> None:
+        now = self.service.clock.now()
+        self._unrecorded = {run_id: expires for run_id, expires in self._unrecorded.items() if expires > now}
+        self._unrecorded[turn.run_id] = turn.expires_at
 
     async def _stall_leftovers(self, type_name: str, aggregate_id: str) -> list[str]:
         """Fail every `running` record. Only valid while holding the aggregate's lock: then they are dead turns."""
         state = (await self._within(self.service.get(type_name, aggregate_id, self.system_principal))).aggregate
         stalled = []
         for item in state.get(self.config.runs_collection, []):
-            if item.get("status") == "running" and await self._finish_record(
-                type_name, aggregate_id, item["id"], "failed", STALLED, None
+            if (
+                item.get("status") == "running"
+                and await self._finish_record(type_name, aggregate_id, item["id"], "failed", STALLED, None)
+                == "recorded"
             ):
                 stalled.append(item["id"])
                 logger.warning("run %s on %s %s was stalled by a dead turn", item["id"], type_name, aggregate_id)
