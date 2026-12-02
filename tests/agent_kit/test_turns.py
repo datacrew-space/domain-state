@@ -731,3 +731,41 @@ async def test_inline_tools_are_refused_once_the_lock_is_lost(world, runners):
     if "result" in seen:  # on a slow store the turn can end before the call returns; either way nothing was written
         assert seen["result"].is_error
     assert (await world.state())["notes"] == []
+
+
+# --- start is idempotent on op_id (B2) -----------------------------------------------------------------
+
+
+async def test_a_replayed_start_returns_the_original_run_without_running_the_agent(world, runners):
+    first_agent = FakeAgent(scripted_reply("one", "conv-1"))
+    first = await start(make(runners, world, first_agent), world, op_id="op-1")
+    original = await ended(first)
+
+    second_agent = FakeAgent(scripted_reply("two", "conv-2"))
+    replay = await start(make(runners, world, second_agent), world, op_id="op-1")
+    result = await ended(replay)
+
+    assert replay.run_id == first.run_id and replay.replayed and not first.replayed
+    assert second_agent.calls == [], "the agent must not run again"
+    assert (result.status, result.error_code, result.conversation_ref) == (
+        original.status,
+        original.error_code,
+        original.conversation_ref,
+    )
+    assert [r["id"] for r in await world.runs()] == [first.run_id]
+    assert (await world.runs())[0]["status"] == "completed"
+    assert types_of(await drain(replay)) == ["turn_ended"]
+    # the lock is free again for a genuinely new turn
+    assert (await ended(await start(make(runners, world, FakeAgent(scripted_reply("three"))), world))).status == (
+        "completed"
+    )
+
+
+async def test_a_replayed_start_after_a_failed_turn_reports_the_failure(world, runners):
+    failing = FakeAgent([ErrorEvent(code="agent_rejected", message="no")])
+    first = await start(make(runners, world, failing), world, op_id="op-2")
+    await ended(first)
+    agent = FakeAgent(scripted_reply("two"))
+    result = await ended(await start(make(runners, world, agent), world, op_id="op-2"))
+    assert (result.status, result.error_code) == ("failed", "agent_rejected")
+    assert agent.calls == []

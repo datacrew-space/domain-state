@@ -117,8 +117,11 @@ _STREAM_END = object()
 class TurnStream:
     """The events of one turn, from `turn_started` to `turn_ended`."""
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, run_id: str, *, replayed: bool = False) -> None:
         self.run_id = run_id
+        self.replayed = replayed
+        """True when this is the answer to a repeated `start` with the same `op_id`: the original run, which is
+        not run again. It holds only `turn_ended`, with the original outcome."""
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._finished = asyncio.Event()
         self._result: TurnEnded | None = None
@@ -249,7 +252,10 @@ class TurnRunner:
         op_id: str | None = None,
     ) -> TurnStream:
         """Take the aggregate's turn, record the run and start the agent. Raises `TurnInProgressError` while
-        another turn holds the aggregate (nothing is written), and `NotFoundError` if `principal` cannot write it."""
+        another turn holds the aggregate (nothing is written), and `NotFoundError` if `principal` cannot write it.
+
+        A repeated `start` with an `op_id` that already started a run does not run the agent again: it returns a
+        stream with `replayed=True` holding the original run's `turn_ended`."""
         if self._closed:
             raise TurnConfigError("the runner is closed")
         if not self.agent.stateful and self.config.transcript_collection is None:
@@ -260,7 +266,11 @@ class TurnRunner:
         try:
             await self._renew(held)
             await self._stall_leftovers(type_name, aggregate_id)
+            before = await self._run_records(type_name, aggregate_id)
             run_id = await self._write_start(type_name, aggregate_id, principal, op_id)
+            if run_id in before:
+                started = True  # not ours to fail: the run is the original one
+                return await self._replayed(type_name, aggregate_id, run_id, held)
             credential = await self.credentials.mint(
                 principal, AggregateRef(type=type_name, id=aggregate_id), run_id, self.config.credential_ttl
             )
@@ -283,6 +293,29 @@ class TurnRunner:
                 if run_id is not None:
                     await self._finish_record(type_name, aggregate_id, run_id, "failed", START_FAILED, None)
                 await self._lock.release(held.key, held.token)
+
+    async def _replayed(self, type_name: str, aggregate_id: str, run_id: str, held: Turn) -> TurnStream:
+        """The answer to a repeated `start`: the original run's outcome, read from its record. The lock this
+        call took is released at once, since no turn runs."""
+        try:
+            record = (await self._run_records(type_name, aggregate_id))[run_id]
+        finally:
+            await self._lock.release(held.key, held.token)
+        logger.info("start replayed for run %s on %s %s; the agent was not run again", run_id, type_name, aggregate_id)
+        stream = TurnStream(run_id, replayed=True)
+        stream._push(
+            TurnEnded(
+                run_id=run_id,
+                status="completed" if record.get("status") == "completed" else "failed",
+                error_code=record.get("error_code"),
+                conversation_ref=record.get("conversation_ref"),
+            )
+        )
+        return stream
+
+    async def _run_records(self, type_name: str, aggregate_id: str) -> dict[str, dict[str, Any]]:
+        state = (await self.service.get(type_name, aggregate_id, self.system_principal)).aggregate
+        return {item["id"]: item for item in state.get(self.config.runs_collection, [])}
 
     async def reclaim_stalled(self, aggregates: Iterable[tuple[str, str]] = ()) -> list[str]:
         """Fail the `running` records of turns whose process died. For each `(type, id)` named, take the lock
