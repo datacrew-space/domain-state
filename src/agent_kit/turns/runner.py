@@ -442,8 +442,10 @@ class TurnRunner:
             raise
         turn.over = True  # from here the credential is dead, even if the producer ignores its cancellation
         await self._stop_producer(producer, turn)
-        if turn.lost and error_code is None:
-            status, error_code = "failed", LOCK_LOST
+        if turn.lost or error_code == LOCK_LOST:
+            # Another holder may own the aggregate now: forward nothing of the agent's ending, keep no
+            # conversation ref on the failed record and write no transcript.
+            status, error_code, terminal, relay_error = "failed", LOCK_LOST, None, None
         ended_ref = terminal.conversation_ref if isinstance(terminal, Done) else None
         wrote = True
         if isinstance(terminal, Done) and not self.agent.stateful:
