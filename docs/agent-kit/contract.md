@@ -13,8 +13,9 @@ src/domain_state/        the state core. Imports nothing from agent_kit (a test 
 src/agent_kit/
   port/                  Agent port, event union, tool-access shapes, credential port, local credential
   turns/                 TurnRunner, run-record and transcript registration, renewable lock
-  testing/               FakeAgent, make_agent_contract_tests
-  tools/                 (later layer) OpenAI definitions and MCP from the served API description
+  testing/               FakeAgent, make_agent_contract_tests, SseConnection (an ASGI client for event streams)
+  tools/                 tool definitions derived from the served API description; AppToolSurface (in process)
+  http/                  turn credential dependency, the agent app and the user app, turn routes and stream
   plugins/               (later layer) openai_compatible (inline), letta (remote)
 templates/server/        (later layer) the server template, outside the import packages
 ```
@@ -115,7 +116,7 @@ class TurnRunner:
 
 `TurnRunner.authenticate(credential, *, aggregate) -> TurnClaims` is described in section 3. A store or lock call, or the credential port's `verify`, that exceeds `store_deadline` inside `authenticate` raises `TimeoutError` (the route answers 503, not 401).
 
-`start` is idempotent on `op_id`: a repeated `start` whose `op_id` already started a run does not run the agent again. It returns a `TurnStream` with `replayed=True`, the original `run_id`, holding only `turn_ended` with the original run's status, error code and conversation ref (read from its record), and it releases the lock it took. A replayed `start` while the original is still running is refused as `TurnInProgressError` like any second start.
+`start` is idempotent on `op_id`: a repeated `start` whose `op_id` already started a run does not run the agent again. It returns a `TurnStream` with `replayed=True`, the original `run_id`, holding only `turn_ended` with the original run's status, error code and conversation ref (read from its record), and it releases the lock it took. A replayed `start` while the original is still running is refused as `TurnInProgressError` like any second start (HTTP 409).
 
 Raised by the runner: `TurnConfigError` (wiring: non-renewable lock, non-system principal, remote agent with no endpoint, closed runner), `TranscriptNotConfiguredError`, `TurnAbandonedError` (from `TurnStream.wait()` when `aclose()` ended the turn), and the service's `TurnInProgressError` / `NotFoundError` from `start`.
 
@@ -160,35 +161,75 @@ Run-record verbs registered by `register_turn_runs(at, collection="runs")`: `sta
 
 `register_transcript(at, collection="transcript")` adds a `TranscriptItem` collection (`conversation_ref`, `run_id`, `role`, `text`, all immutable) with the verb `append_transcript` and a system-only guard. The runner reads entries for the conversation before the turn and appends the user and assistant entries after a `Done`; a failed turn writes none. Configuring a stateless agent without `transcript_collection` raises `TranscriptNotConfiguredError` at `start`. Transcript text is never logged.
 
-## 6. HTTP routes and event stream (specified here, built in a later layer)
+## 6. HTTP routes, the event stream and the tool surface (`agent_kit.http`, `agent_kit.tools`)
 
-Mounted by `build_agent_router(domain, runner, ...)`, consistent with `domain_state.fastapi.router`: path prefix `/{aggregate path}/{aggregate_id}`, operation ids `{domain}_{verb}_{target}` (target = aggregate type), the same error envelope, the host's principal dependency. The existing opt-in `/turn` lock routes (`begin_turn`, `end_turn`) are unrelated and stay; these use the plural `/turns`.
+Needs the `agent-kit` extra (FastAPI, httpx). `agent_kit`, `agent_kit.port`, `agent_kit.turns` and `agent_kit.testing` import neither (a test enforces it).
+
+### Two apps over one service
+
+| App | Built by | Takes | Carries |
+|---|---|---|---|
+| agent app | `create_agent_app(domain, service, runner)` | the turn credential, nothing else | the state routes (`build_router`); what a tool call and a remote agent reach |
+| user app | `create_user_app(domain, service, runner, principal_dependency, *, keepalive=15.0, poll_interval=1.0)` | the host's own authentication | the state routes and the turn routes below |
+
+Both serve the same state routes from the same service, so a write is the same write however it arrives. There is no single app that accepts both kinds of credential. The tool surface is bound to the agent app (`AppToolSurface.bind(agent_app)`): a model can read and write the aggregate but cannot start turns, and a person's credential never reaches a tool.
+
+### Turn routes
+
+Mounted by `build_agent_router(domain, runner, principal_dependency, ...)`, consistent with `domain_state.fastapi.router`: path prefix `/{aggregate path}/{aggregate_id}`, operation ids `{domain}_{verb}_{target}` (target = aggregate type), the same error envelope, the host's principal dependency. The existing opt-in `/turn` lock routes (`begin_turn`, `end_turn`) are unrelated and stay; these use the plural `/turns`. An aggregate with a collection or a root verb named `turns`, or an operation id that would repeat, raises `ValueError` when the routes are built. Their `x-domain-state` ops are `start_turn` and `stream`, which the tool surface never offers.
 
 | Operation id | Route | Notes |
 |---|---|---|
-| `{d}_start_turn_{type}` | `POST /{path}/{id}/turns` | 202 |
-| `{d}_stream_turns_{type}` | `GET /{path}/{id}/turns/events` | SSE, read access |
+| `{d}_start_turn_{type}` | `POST /{path}/{id}/turns` | 202; the caller must be able to write the aggregate |
+| `{d}_stream_turns_{type}` | `GET /{path}/{id}/turns/events` | SSE; the caller must be able to read the aggregate |
 
-**Start.** Request `{ "text": str|null, "actions": [{"name", "payload"}], "conversation_ref": str|null, "op_id": str }` (`op_id` also accepted as `Idempotency-Key`; unknown keys 422; neither text nor actions 422 `validation_failed`). Response 202 `{ "run_id", "aggregate_id", "conversation_ref", "started_at" }`. Refusals use the existing envelope: 404 `not_found` (cannot write), 409 `turn_in_progress`, 503 `dependency_unavailable`. A retry with the same `op_id` while the run exists returns the original 202 and does not run the agent again (`TurnRunner.start` returns a stream with `replayed=True`, section 4). The response never contains a credential.
+**Start.** Request `{ "text": str|null, "actions": [{"name", "payload"}], "conversation_ref": str|null, "op_id": str }`. `op_id` is required, in the body or as `Idempotency-Key` (both given and different: 422 with field `op_id`). Unknown keys, an empty text, and neither text nor actions are 422 `validation_failed`. Response 202 `{ "run_id", "aggregate_id", "conversation_ref", "started_at" }`. Refusals use the existing envelope: 404 `not_found` (cannot write, or no such aggregate), 409 `turn_in_progress` (`retryable: true`; nothing is written, the agent is not started), 503 `dependency_unavailable`. The response never contains a credential.
 
-**Stream.** `text/event-stream`. Each frame is `event: <name>`, `id: <n>`, `data: <json>`. One stream per aggregate carries the agent's reply events and the change frames the state layer already produces. `?since_version=N` (or `Last-Event-ID` on a frame id) replays frames after N first via the same code as `changes`; when only a full view is possible it sends `full`.
+A start whose `op_id` already started a run, repeated after that run has ended, returns 202 with the original run and does not run the agent again (`TurnRunner.start` returns a stream with `replayed=True`, section 4). Repeated while that run is still going it is 409 like any second start; the client watches the stream for the run's end.
 
-| SSE `event` | `data` |
-|---|---|
-| `turn_started` | `{run_id, conversation_ref}` |
-| `reply_delta` | `{run_id, text}` |
-| `tool_started` | `{run_id, call_id, name}` |
-| `tool_finished` | `{run_id, call_id, name, status}` |
-| `done` | `{run_id, conversation_ref}` |
-| `error` | `{run_id, code, message}` |
-| `turn_ended` | `{run_id, status, error_code, conversation_ref}` |
-| `frame` | one `Frame` from `domain_state.frames` (its `version` is the SSE `id`) |
-| `full` | a `FullView` |
-| `keepalive` | `{}` every 15 s while idle |
+**Stream.** `text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`. One stream per aggregate carries the agent's reply events and the aggregate's state frames. Each event is `event: <name>`, optionally `id: <n>`, `data: <one line of json>`.
 
-There is no terminal event for the stream itself. Order within one run: `turn_started`, then agent events, then `done` or `error`, then `turn_ended`. Frames interleave with agent events in commit order per aggregate.
+| SSE `event` | `data` | `id` |
+|---|---|---|
+| `turn_started` | `{run_id, conversation_ref}` | none |
+| `reply_delta` | `{run_id, text}` | none |
+| `tool_started` | `{run_id, call_id, name}` | none |
+| `tool_finished` | `{run_id, call_id, name, status}` | none |
+| `done` | `{run_id, conversation_ref}` | none |
+| `error` | `{run_id, code, message}` | none |
+| `turn_ended` | `{run_id, status, error_code, conversation_ref}` | none |
+| `frame` | one `Frame` from `domain_state.frames` | the frame's `version`, on the last frame of that version only |
+| `full` | a `FullView` | its `version` |
+| `keepalive` | `{}` | none |
 
-**Credential on the HTTP API and the MCP endpoint.** `Authorization: Bearer <turn credential>`, checked by the one auth dependency both use, which calls `TurnRunner.authenticate` (signature, expiry, this aggregate, and the run still running). A missing, malformed, badly signed, expired, other-user, other-aggregate or other-run credential gets the same answer: 401, body `{"error": {"code": "credential_refused", "message": "credential refused", "retryable": false}}`, no reason, no hint. The reason goes to the server log (never the token). This is a deliberate exception to R23's 404, so a probing agent learns nothing about which part failed (see the addendum below).
+A turn ends with exactly one `turn_ended`, after any `done` or `error`, also when it fails. There is no terminal event for the stream itself.
+
+*Order.* State frames come in commit order. Before each agent event the stream sends every state frame committed so far, so a frame is never later than an agent event emitted after its commit (the note a tool wrote is on the stream before that call's `tool_finished`, and the run record's end before `turn_ended`). A frame may arrive earlier than the agent event that describes it.
+
+*State is polled.* The core has no push channel for committed state, so the stream reads `DomainService.changes` every `poll_interval` (default 1 s) and before each agent event. `keepalive` is sent after `keepalive` seconds (default 15) with nothing else written.
+
+*Start of a stream.* Without `since_version` the stream starts at the aggregate's current version: only changes from then on are sent. A client that has just read the aggregate passes that version as `since_version`, so nothing between the read and the connection is lost.
+
+*Resume.* `?since_version=N` or the `Last-Event-ID` header (the query wins) sends every state change after version N first, by the same code as `changes`, then goes live. The id of a `frame` is its version and is on the last frame of that version, so the last id a client received is a complete version and resuming from it neither misses nor repeats a frame. When a delta cannot be built (the frames were compacted, or an item was deleted in the range) it sends one `full` event instead, whose id is the current version. A value that is not an integer, is negative or is above the current version is 422 with field `since_version`, before any streaming. Agent events are not replayed: a client that reconnects mid-turn learns the turn's end from `turn_ended` and the run's record from the aggregate.
+
+*Slow consumers.* Each stream holds a bounded queue (`TurnConfig.subscriber_queue`). A consumer that falls further behind is dropped: its backlog is discarded, a warning is logged and the response ends. It reconnects with `since_version` and is brought up to date from the state. A client that disconnects leaves nothing behind and does not end its turn; closing the runner ends every stream.
+
+A person who cannot read the aggregate gets 404 before streaming and no subscription is kept; a request with no host credential is the host dependency's answer (401 for a bearer scheme).
+
+### Credential on the agent app and the MCP endpoint
+
+`Authorization: Bearer <turn credential>`, checked by the one auth dependency both use (`credential_principal_dependency(runner)`), which calls `TurnRunner.authenticate` (signature, expiry, this aggregate, and the run still running). A missing, malformed, badly signed, expired, other-user, other-aggregate, other-run or ended-run credential gets the same answer: 401 with `WWW-Authenticate: Bearer`, body `{"error":{"code":"credential_refused","message":"credential refused","retryable":false}}` byte for byte, no reason, no hint. The reason goes to the server log (never the token, a prompt or a reply). A store or lock that does not answer in time is 503 `dependency_unavailable`, not a refusal. This is a deliberate exception to R23's 404, so a probing agent learns nothing about which part failed (see the addendum below).
+
+### Tool surface
+
+`derive_tools(openapi, role, domain)` turns the app's served description into tools; `AppToolSurface(domain, endpoint=None, timeout=30 s)` is the `ToolSurface` the runner uses. `bind(agent_app)` takes the description the app serves (a drift test compares them), `definitions(role)` returns the tools for the role, and `execute(claims, call)` runs a call.
+
+- A tool is one operation, named by its operation id (`{domain}_{verb}_{target}`; a name a model API would refuse raises `ToolSurfaceError` at startup). Its parameters are the operation's path and query parameters and body properties in one JSON Schema object (`additionalProperties: false`).
+- Never offered: the lock routes, batch, anything with no aggregate id in its path (a credential is bound to one aggregate), writes to the run and transcript collections, the runner's own verbs (`SYSTEM_VERBS`), an operation or transition the role may not run, the turn routes.
+- Never in the arguments: the aggregate id (the credential fixes it; an `aggregate_id` argument is `invalid_arguments`), `op_id` (the surface sets it), and any field the role may not write (`x-roles` excludes the role) or that is derived. The route still enforces the role, so a field a model sends anyway is refused with 403 `field_not_writable`. `dry_run` and `base_version` stay.
+- A call runs as the app's own route, in process (ASGI), as the credential's principal: the claims travel in a context variable that only an in-process call sets, so a network request never inherits them. Writes are attributed to the agent and the run (`actor.agent_run_id`). The `Idempotency-Key` is `{run_id}:{call_id}`: a retried call has the effect of the first and returns its stored result; the same call id with other arguments is an error result (`idempotency_mismatch`) and writes nothing more.
+- A call that cannot be run, or fails, is a `ToolResult` with `is_error`, never an exception: `unknown_tool`, `invalid_arguments`, `tool_timeout`, `tool_failed` (a bug in a route gives no detail to the model), or the route's own error envelope.
+- A tool write in flight when a turn ends can still commit: the window is bounded by `tool_deadline`.
 
 ## 7. Plugin contract suite (`agent_kit.testing`)
 
