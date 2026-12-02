@@ -1,0 +1,73 @@
+"""The credential dependency: one place a turn credential becomes a `Principal` over HTTP (contract section 6).
+
+It resolves the aggregate from the route (its type from the `x-domain-state` extension, its id from the path), asks
+`TurnRunner.authenticate` (signature, expiry, aggregate, and the run still running) and returns the claims'
+principal. Every refusal is the same answer: 401, a fixed body, no reason. The reason goes to the server log.
+"""
+
+import logging
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from agent_kit.inprocess import current_claims
+from agent_kit.port import AggregateRef, CredentialRefusedError, RefusalReason
+from agent_kit.turns import TurnRunner
+from domain_state.errors import DependencyUnavailableError
+from domain_state.fastapi.openapi import EXTENSION
+from domain_state.types import Principal
+
+logger = logging.getLogger(__name__)
+
+REFUSED_BODY = {"error": {"code": "credential_refused", "message": "credential refused", "retryable": False}}
+_bearer = HTTPBearer(auto_error=False, description="The turn credential the app handed the agent.")
+
+
+class CredentialRefused(Exception):
+    """Raised by the dependency, answered by `install_credential_handler` as the one uniform 401."""
+
+
+async def _refused(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(REFUSED_BODY, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+
+def install_credential_handler(app: FastAPI) -> None:
+    app.add_exception_handler(CredentialRefused, _refused)
+
+
+def _aggregate(request: Request) -> AggregateRef | None:
+    route: Any = request.scope.get("route")
+    extension = (getattr(route, "openapi_extra", None) or {}).get(EXTENSION) or {}
+    type_name = extension.get("aggregate")
+    aggregate_id = request.path_params.get("aggregate_id")
+    if not isinstance(type_name, str) or not isinstance(aggregate_id, str):
+        return None
+    return AggregateRef(type=type_name, id=aggregate_id)
+
+
+def credential_principal_dependency(runner: TurnRunner) -> Any:
+    """The `principal_dependency` for an app that takes turn credentials and nothing else."""
+
+    async def principal(
+        request: Request, bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
+    ) -> Principal:
+        aggregate = _aggregate(request)
+        if aggregate is None:
+            logger.warning("turn credential refused: %s", RefusalReason.wrong_aggregate.value)
+            raise CredentialRefused
+        claims = current_claims()
+        try:
+            if claims is not None:
+                # An in-process tool call: the runner authenticated the turn before it was dispatched.
+                claims.require(aggregate.type, aggregate.id)
+            else:
+                claims = await runner.authenticate(bearer.credentials if bearer else None, aggregate=aggregate)
+        except CredentialRefusedError as err:
+            raise CredentialRefused from err
+        except TimeoutError as err:
+            raise DependencyUnavailableError("the credential could not be checked in time") from err
+        return claims.principal()
+
+    return principal
