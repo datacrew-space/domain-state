@@ -1,0 +1,14 @@
+# Repository ruff rules. Ruff discovers this file; it extends the shared base copy.
+# Never write `select =` here: it would replace the base rule set. Add rules with `extend-select`.
+# The base already selects BLE (blind except), which covers the BLE001 this repo selected before.
+# Line length 120 also comes from the base.
+extend = "ruff-base.toml"
+
+[lint]
+# Grandfathered violations found when the shared base was adopted. This table may only shrink:
+# fix a file, then delete its line.
+[lint.extend-per-file-ignores]
+"src/domain_state/mdrag/durable.py" = ["TID251"]
+"src/domain_state/service.py" = ["E402"]
+"tests/conformance/test_citations_check.py" = ["E402"]
+"tests/mdrag/test_durable_ledger.py" = ["ASYNC110"]

@@ -1,0 +1,55 @@
+name: Claude Code Review
+
+# Copy to .github/workflows/claude-code-review.yml in a repository that should use the review loop.
+# The Infisical coordinates are the adopter's, so they come from repository variables, not from this file.
+# Pin BOTH the `uses:` ref and `tooling-ref` to the same commit SHA of datacrew-space/ci-workflows,
+# and bump them together in a reviewed PR (Renovate or Dependabot can do it).
+
+on:
+  pull_request:
+    # Keep `edited`. A stacked PR that GitHub retargets to the base branch after its parent merges
+    # fires `edited`, not `synchronize`. The review is skipped while the PR targets another branch, and a
+    # skipped review counts as a pass, so without a run on the retarget the PR could merge unreviewed.
+    # Title and body edits are ignored by the `if:` and the concurrency group below.
+    types: [opened, synchronize, ready_for_review, reopened, edited]
+
+# A review of a superseded head is wasted tokens; review only the latest push. Except the
+# responder's own push: that run waits, so the run that pushed still reaches its `report` job.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && github.event.changes.base == null && '-edit' || '' }}
+  cancel-in-progress: ${{ github.event.sender.login != 'ci-review-responder[bot]' }}
+
+permissions:
+  contents: read
+  statuses: write
+  pull-requests: write
+  issues: write
+  checks: read
+  actions: read
+
+jobs:
+  review:
+    # Opt-in: set the repository variable CLAUDE_REVIEW_ENABLED=true once the secrets exist.
+    if: ${{ vars.CLAUDE_REVIEW_ENABLED == 'true' && (github.event.action != 'edited' || github.event.changes.base != null) }}
+    uses: datacrew-space/ci-workflows/.github/workflows/claude-code-review.yml@2e9a4b38f8898869f069320f338199cbe8bff567
+    with:
+      tooling-ref: 2e9a4b38f8898869f069320f338199cbe8bff567
+      infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
+      infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+      # Same runner variable as ci.yml, so the review runs where CI runs.
+      runs-on: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
+      # responder-bot-login: my-responder   # only if your responder App is not ci-review-responder
+      # responder-bot-id: "123456"          # that App's bot user id; also change the cancel-in-progress
+      #                                     # line above from ci-review-responder[bot] to it
+      # base-branch: main                     # a LITERAL name; PRs on other bases (stacks) are skipped.
+      #                                       # Never pass ${{ github.event.pull_request.base.ref }}.
+      # protected-paths-extra: |              # globs, one per line, always protected
+      #   *auth*.py
+      #   */generated/*
+      # reviewer-agent: .agents/agents/code-reviewer.md   # read from the BASE branch, not the PR; if it is
+      # responder-agent: .agents/agents/review-responder.md # not there yet, the generic template is used (warning)
+      # runs-on: '["self-hosted", "linux"]'   # JSON; default is "ubuntu-latest"
+      # push-runs-on: '"ubuntu-latest"'       # JSON; unset disables the responder's push
+    secrets:
+      INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+      INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}

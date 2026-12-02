@@ -14,12 +14,12 @@ domains.
 
 ## Prerequisites
 
-- Read [domain-state: docs/spec.md](https://github.com/jaewilson07/domain-state/blob/main/docs/spec.md) (R-numbers, levels in section 11,
+- Read [domain-state: docs/spec.md](https://github.com/datacrew-space/domain-state/blob/main/docs/spec.md) (R-numbers, levels in section 11,
   harness tests in section 12).
 - Read the method by example: `docs/dry-runs/bid-buddy-onlyalix.md` (bid-buddy and
   the onlyalix blog) and `docs/dry-runs/pattern-hunter.md`
   (contract audit plus implementation audit).
-- [domain-state: src/domain_state/audit.py](https://github.com/jaewilson07/domain-state/blob/main/src/domain_state/audit.py) runs the OpenAPI part of the
+- [domain-state: src/domain_state/audit.py](https://github.com/datacrew-space/domain-state/blob/main/src/domain_state/audit.py) runs the OpenAPI part of the
   audit if it exists. Read it and run it against the system's OpenAPI document,
   then treat its report as input, not the verdict. It cannot see stores, auth
   internals or agent tools.
@@ -54,7 +54,7 @@ domains.
    mapping table, out-of-scope state, conformance path, bugs found, spec changes
    suggested, open questions.
 9. **Feed the spec.** A gap the spec cannot express is a spec finding, tagged for
-   [domain-state: docs/spec.md](https://github.com/jaewilson07/domain-state/blob/main/docs/spec.md). Do not edit the spec from an audit.
+   [domain-state: docs/spec.md](https://github.com/datacrew-space/domain-state/blob/main/docs/spec.md). Do not edit the spec from an audit.
 
 Done when every entity and mutation has a row, the level is stated, each gap
 appears in the path or the open questions, and security findings are listed
