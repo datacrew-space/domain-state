@@ -6,7 +6,7 @@ outbox entries land together or roll back together
 (R32, R36). `claim_outbox` stamps a lease in its own `BEGIN IMMEDIATE`, so two relays sharing the file never
 claim the same entry within one lease. Compaction is detected, not stored: `read_frames` answers None when
 the frames right after `since_version` are no longer present. `run_with_connection` lets an extension keep its own
-tables in the same file (the mdrag extra's `ds_`-prefixed ledger tables).
+tables in the same file (an optional extra's `ds_`-prefixed ledger tables).
 """
 
 from __future__ import annotations
