@@ -8,5 +8,6 @@ from agent_kit.tools.derive import (
     derive_tools,
     system_written,
 )
+from agent_kit.tools.surface import AppToolSurface
 
-__all__ = ["OFFERED_OPS", "DerivedTool", "ToolSurfaceError", "derive_tools", "system_written"]
+__all__ = ["OFFERED_OPS", "AppToolSurface", "DerivedTool", "ToolSurfaceError", "derive_tools", "system_written"]
