@@ -14,6 +14,7 @@ import pytest
 from pydantic import SecretStr
 
 from agent_kit.port import (
+    AgentErrorCode,
     AgentEvent,
     AgentRejectedError,
     AgentUnavailableError,
@@ -1167,3 +1168,143 @@ async def test_a_stalled_turn_whose_lock_already_lapsed_does_not_disturb_the_nex
     assert runs[taken_over.run_id]["status"] == "running"
     with pytest.raises(TurnInProgressError):
         await start(make(runners, world, FakeAgent(scripted_reply("x"))), world)  # the new holder still holds it
+
+
+# --- a sweep and the owner end one run under one operation id (#54) ------------------------------------------
+
+
+async def test_a_sweep_ending_a_run_before_its_owner_leaves_one_ending_and_no_error(world, runners, caplog):
+    """The lock lapsed, another process swept the run as stalled, and only then did the owner try to end it. The
+    owner reports the ending that is on record, labels nothing unrecorded and logs no traceback."""
+    agent = GatedAgent([ReplyDelta(text="a")], [ReplyDelta(text="b"), Done(conversation_ref="c")])
+    owner = make(runners, world, agent)
+    stream = await start(owner, world)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    world.clock.advance(seconds=121)  # the lock lapses
+    process = world.fresh_process()
+    sweeper = make(runners, process, FakeAgent(scripted_reply("x")))
+    assert await sweeper.reclaim_stalled([("room", world.room)]) == [stream.run_id]
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        agent.gate.set()
+        rest = await drain(stream)
+
+    result = rest[-1]
+    assert (result.status, result.error_code, result.conversation_ref) == ("failed", STALLED, None)
+    assert result.error_code != END_UNRECORDED
+    assert "done" not in types_of(rest), "the agent's ending is not forwarded when another ending is on record"
+    [run] = await world.runs()
+    assert (run["status"], run["error_code"]) == ("failed", STALLED)
+    assert stream.run_id not in owner._unrecorded
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info] == []
+
+
+# --- what the unrecorded end replaces, and how long its window is (#54) --------------------------------------
+
+
+async def test_an_unrecorded_end_replaces_only_a_completed_turns_ending(world, runners):
+    """`turn_end_unrecorded` stands in for a success the record cannot confirm. A turn that failed keeps its own
+    error code even when its end cannot be recorded either; this process refuses its credential all the same."""
+    BrokenEnd(world, "raise")
+    runner = make(runners, world, FakeAgent([ErrorEvent(code=AgentErrorCode.agent_rejected, message="no")]))
+    result = await ended(await start(runner, world))
+    assert (result.status, result.error_code) == ("failed", "agent_rejected")
+    assert [r["status"] for r in await world.runs()] == ["running"]
+
+
+async def test_the_window_for_an_unrecorded_end_is_up_to_three_store_deadlines(world, runners):
+    """Between the turn being over and its lock being released: the transcript write and two attempts at the end
+    write, each up to `store_deadline`. The owner refuses the credential throughout; another process accepts it
+    until the lock is released, which is when `turn_ended` is sent (#55)."""
+    deadline = 0.05
+    BrokenEnd(world, "hang")
+    wrapped = world.service.call_verb
+
+    async def both(type_name, aggregate_id, verb, *args, **kwargs):
+        if verb == "append_transcript":
+            await asyncio.Event().wait()
+        return await wrapped(type_name, aggregate_id, verb, *args, **kwargs)
+
+    world.service.call_verb = both
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    runner = make(
+        runners,
+        world,
+        FakeAgent([Callback(grab), *scripted_reply("one")], tool_mode="remote", stateful=False),
+        transcript_collection="transcript",
+        store_deadline=timedelta(seconds=deadline),
+    )
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("x")))
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    stream = await start(runner, world)
+    accepted_while_ending = False
+    ending = asyncio.ensure_future(ended(stream))
+    while not ending.done():
+        if captured and runner._turns and next(iter(runner._turns.values())).over:
+            try:
+                await other.authenticate(captured["token"], aggregate=room_ref(process))
+                accepted_while_ending = True
+            except CredentialRefusedError:
+                pass
+        await asyncio.sleep(0.005)
+    result = await ending
+    elapsed = loop.time() - began
+    assert result.error_code == "transcript_write_failed"
+    assert 3 * deadline * 0.9 <= elapsed < 3 * deadline + 1.0, f"three store deadlines, not {elapsed:.2f}s"
+    assert accepted_while_ending, "another process accepts the credential until the lock is released"
+    assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+    assert await refusal_of(runner, captured["token"], world) is RefusalReason.run_ended
+
+
+# --- a tool call already past the credential check (#54) ------------------------------------------------------
+
+
+async def test_a_tool_call_past_the_credential_check_may_still_write_after_the_end_is_recorded(world, runners):
+    """The check is made once, when a call starts. A call that passed it keeps running (parallel tool calls
+    outlive the agent's stream); its write lands after the run's end is on record, attributed to that run, and the
+    next call with the same credential is refused. The contract states this window (section 3)."""
+    gate = asyncio.Event()
+    real = world.surface.execute
+    captured: dict = {}
+
+    async def slow_execute(claims, call):
+        await gate.wait()
+        return await real(claims, call)
+
+    world.surface.execute = slow_execute
+
+    class FiresAndFinishes:
+        name = "parallel"
+        stateful = True
+        tool_mode: Literal["inline", "remote"] = "inline"
+
+        async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
+            captured["execute"] = tools.execute
+            captured["call"] = asyncio.ensure_future(
+                tools.execute(ToolCall(call_id="1", name="add_note", arguments={"title": "late"}))
+            )
+            await asyncio.sleep(0.02)  # the call has passed the credential check and waits in the surface
+            yield Done(conversation_ref="c")
+
+    stream = await start(make(runners, world, FiresAndFinishes()), world)
+    assert (await ended(stream)).status == "completed"
+    assert [r["status"] for r in await world.runs()] == ["completed"]
+    assert (await world.state())["notes"] == []
+
+    gate.set()
+    assert not (await asyncio.wait_for(captured["call"], TIMEOUT)).is_error
+    [note] = (await world.state())["notes"]
+    frames = await world.service.history("room", world.room, SYSTEM, item_id=note["id"])
+    assert frames[-1].actor.agent_run_id == stream.run_id, "the late write still names the run it belongs to"
+
+    refused = await captured["execute"](ToolCall(call_id="2", name="add_note", arguments={"title": "after"}))
+    assert refused.is_error and refused.content["error"]["code"] == "credential_refused"
+    assert len((await world.state())["notes"]) == 1
