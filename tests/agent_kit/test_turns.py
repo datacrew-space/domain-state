@@ -340,7 +340,7 @@ async def test_tool_activity_extends_the_silence_limit(world, runners):
     assert result.status == "completed", "a tool that outlasts the silence limit is activity, not silence"
 
 
-async def test_a_lost_lock_fails_the_turn(world, runners):
+async def test_a_lost_lock_fails_the_turn_and_keeps_the_agents_ending_to_itself(world, runners):
     agent = GatedAgent([ReplyDelta(text="a")], [ReplyDelta(text="b"), Done(conversation_ref="c")])
     runner = make(runners, world, agent)
     stream = await start(runner, world)
@@ -348,10 +348,34 @@ async def test_a_lost_lock_fails_the_turn(world, runners):
     await asyncio.wait_for(anext(stream), TIMEOUT)
     world.lock._held.clear()  # the lock is taken from under the turn (a lapsed lease handed to someone else)
     agent.gate.set()
-    result = await ended(stream)
-    assert (result.status, result.error_code) == ("failed", LOCK_LOST)
+    rest = await drain(stream)
+
+    assert types_of(rest)[-1] == "turn_ended" and "done" not in types_of(rest), "no terminal event after the loss"
+    result = rest[-1]
+    assert (result.status, result.error_code, result.conversation_ref) == ("failed", LOCK_LOST, None)
     [run] = await world.runs()
-    assert (run["status"], run["error_code"]) == ("failed", LOCK_LOST)
+    assert (run["status"], run["error_code"], run["conversation_ref"]) == ("failed", LOCK_LOST, None)
+    assert await runner.reclaim_stalled([("room", world.room)]) == []
+
+
+async def test_a_lost_lock_writes_no_transcript_for_a_stateless_agent(world, runners):
+    class LosesThenFinishes:
+        name = "stateless"
+        stateful = False
+        tool_mode: Literal["inline", "remote"] = "inline"
+
+        async def run_turn(self, *, conversation_ref, turn, tools, transcript=()):
+            yield ReplyDelta(text="a")
+            world.lock._held.clear()
+            yield Done(conversation_ref="c")  # the runner notices the loss when it renews for this event
+
+    runner = make(runners, world, LosesThenFinishes(), transcript_collection="transcript")
+    events = await drain(await start(runner, world))
+    assert types_of(events)[-1] == "turn_ended" and "done" not in types_of(events)
+    assert events[-1].error_code == LOCK_LOST and events[-1].conversation_ref is None
+    assert (await world.state())["transcript"] == []
+    [run] = await world.runs()
+    assert (run["status"], run["conversation_ref"]) == ("failed", None)
 
 
 # --- failures ---------------------------------------------------------------------------------------
