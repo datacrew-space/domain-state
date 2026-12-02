@@ -20,6 +20,9 @@ from domain_state.standard_items import RunRecord
 from domain_state.types import ActorKind, Concurrency
 
 TURN_KIND = "turn"
+SYSTEM_VERBS = frozenset({"start_turn_run", "append_transcript"})
+"""Root verbs only the runner may call. A tool surface never offers them (nor any write to the collections of
+`TurnRun` and `TranscriptItem` items)."""
 _END = ("finished_at", "duration_ms", "error_code", "conversation_ref")
 
 
