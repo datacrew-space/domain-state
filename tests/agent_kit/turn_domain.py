@@ -13,10 +13,11 @@ from agent_kit.port import ToolCall, ToolDefinition, ToolResult, TurnClaims
 from agent_kit.turns import TranscriptItem, TurnRun, register_transcript, register_turn_runs
 from domain_state.definition import Domain
 from domain_state.errors import DomainError
-from domain_state.model import Aggregate, Item
+from domain_state.fields import derived, guarded, immutable
+from domain_state.model import Aggregate, Item, Lifecycle, Transition
 from domain_state.ops import OpContext
 from domain_state.service import DomainService
-from domain_state.types import ActorKind, Principal
+from domain_state.types import ActorKind, Concurrency, Principal
 
 domain = Domain("chat", roles=["owner", "editor", "agent:author", "system"])
 
@@ -24,7 +25,24 @@ SYSTEM = Principal(actor_id="agent-kit-system", actor_kind=ActorKind.system, rol
 
 
 class Note(Item):
+    """A note an agent or a person leaves in the room."""
+
+    lifecycle = Lifecycle(
+        initial="draft",
+        transitions=[
+            Transition("publish", to="published", from_states=["draft"], roles=["owner", "editor"]),
+            Transition("retract", to="draft", from_states=["published"]),
+        ],
+    )
+
     title: str
+    body: str = ""
+    status: str = "draft"
+    pinned: bool = guarded(False, roles=["owner", "editor"])
+    """Only an owner or an editor may pin; the agent role may not."""
+    kind: str = immutable("note")
+    """Settable when the note is created, never after."""
+    word_count: int = derived(0)
 
 
 class Room(Aggregate):
@@ -37,6 +55,13 @@ class Room(Aggregate):
 rooms = domain.aggregate(Room, name="room", path="rooms")
 register_turn_runs(rooms)
 register_transcript(rooms)
+
+
+@rooms.verb("clear_notes", roles=["owner"], concurrency=Concurrency.commutative)
+def clear_notes(draft, args) -> None:
+    """Dismiss every note in the room (owner only)."""
+    for note in draft.aggregate.notes:
+        draft.set_verdict("dismissed", collection="notes", item_id=note.id)
 
 
 class NotesSurface:

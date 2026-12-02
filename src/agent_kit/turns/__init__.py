@@ -3,6 +3,7 @@
 from agent_kit.turns.events import TurnEnded, TurnEnvelope, TurnEvent, TurnStarted
 from agent_kit.turns.locks import RenewableInMemoryTurnLock, RenewableTurnLock
 from agent_kit.turns.records import (
+    SYSTEM_VERBS,
     TURN_KIND,
     AppendTranscriptArgs,
     FinishTurnRunArgs,
@@ -32,6 +33,7 @@ __all__ = [
     "END_UNRECORDED",
     "LOCK_LOST",
     "STALLED",
+    "SYSTEM_VERBS",
     "TURN_KIND",
     "AppendTranscriptArgs",
     "FinishTurnRunArgs",
