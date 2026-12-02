@@ -35,12 +35,6 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/domain_state"]
 
-[tool.ruff]
-line-length = 120
-
-[tool.ruff.lint]
-extend-select = ["BLE001"]
-
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
