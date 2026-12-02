@@ -216,6 +216,8 @@ A turn ends with exactly one `turn_ended`, after any `done` or `error`, also whe
 
 A person who cannot read the aggregate gets 404 before streaming and no subscription is kept; a request with no host credential is the host dependency's answer (401 for a bearer scheme).
 
+*Tested over real sockets.* `tests/agent_kit/test_live_server.py` runs both apps on uvicorn (the `dev` extra) and checks the start, the stream to its end, resume by `Last-Event-ID`, keepalive, release after a client disconnects, and the byte-exact 401 with its headers. A slow consumer being dropped is tested in process only: over a socket the kernel's buffers decide when the queue overflows.
+
 ### Credential on the agent app and the MCP endpoint
 
 `Authorization: Bearer <turn credential>`, checked by the one auth dependency both use (`credential_principal_dependency(runner)`), which calls `TurnRunner.authenticate` (signature, expiry, this aggregate, and the run still running). A missing, malformed, badly signed, expired, other-user, other-aggregate, other-run or ended-run credential gets the same answer: 401 with `WWW-Authenticate: Bearer`, body `{"error":{"code":"credential_refused","message":"credential refused","retryable":false}}` byte for byte, no reason, no hint. The reason goes to the server log (never the token, a prompt or a reply). A store or lock that does not answer in time is 503 `dependency_unavailable`, not a refusal. This is a deliberate exception to R23's 404, so a probing agent learns nothing about which part failed (see the addendum below).
