@@ -12,3 +12,14 @@ extend = "ruff-base.toml"
 "src/domain_state/service.py" = ["E402"]
 "tests/conformance/test_citations_check.py" = ["E402"]
 "tests/mdrag/test_durable_ledger.py" = ["ASYNC110"]
+# agent_kit (new in this branch) logs through the standard library: the organisation's logging package is not a
+# dependency of this repository yet. Drop these lines when it is adopted.
+"src/agent_kit/http/auth.py" = ["TID251"]
+"src/agent_kit/http/router.py" = ["TID251"]
+"src/agent_kit/port/local.py" = ["TID251"]
+"src/agent_kit/tools/surface.py" = ["TID251"]
+"src/agent_kit/turns/runner.py" = ["TID251"]
+"tests/agent_kit/test_credentials.py" = ["TID251"]
+"tests/agent_kit/test_http_credentials.py" = ["TID251"]
+"tests/agent_kit/test_http_turns.py" = ["TID251"]
+"tests/agent_kit/test_turns.py" = ["TID251"]

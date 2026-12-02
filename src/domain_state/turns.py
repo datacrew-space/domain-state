@@ -43,3 +43,10 @@ class InMemoryTurnLock:
             held = self._held.get(key)
             if held is not None and held[0] == token:
                 del self._held[key]
+
+    async def holder(self, key: str, *, now: datetime) -> str | None:
+        async with self._lock:
+            held = self._held.get(key)
+            if held is None or held[1] <= now:
+                return None
+            return held[0]

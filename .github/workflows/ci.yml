@@ -87,6 +87,50 @@ jobs:
               exit 1
           fi
 
+  # The wheel of this commit, as a workflow artifact with its sha256: what a reviewer or a downstream
+  # check installs to try the branch. Not a release (release-wheel.yml publishes on a tag) and not the
+  # private index. SOURCE_DATE_EPOCH pins the zip timestamps, so a re-run of the same commit gives the
+  # same bytes.
+  wheel:
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+
+    steps:
+      # The branch head, not the test merge of it: the wheel is named by the commit it is built from.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build wheel
+        run: |
+          pip install build==1.6.1
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build --wheel
+
+      - name: Check the wheel carries both packages, then write its sha256
+        run: |
+          WHEEL=$(find dist -maxdepth 1 -name '*.whl' | head -1)
+          test -n "$WHEEL" || { echo "::error::no wheel was built"; exit 1; }
+          python - "$WHEEL" <<'PY'
+          import sys, zipfile
+          names = zipfile.ZipFile(sys.argv[1]).namelist()
+          for required in ("domain_state/service.py", "agent_kit/turns/runner.py", "agent_kit/http/router.py"):
+              assert required in names, f"{required} is missing from the wheel"
+          PY
+          (cd dist && sha256sum "$(basename "$WHEEL")" > "$(basename "$WHEEL").sha256" && cat "$(basename "$WHEEL").sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/*.whl
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   # The single required status check. It lives in the caller, not in the reusable workflow, so the
   # check name stays `ci-ok`. `if: always()` runs it even when a needed job failed, where a skipped
   # gate would count as a pass for branch protection. A job skipped on purpose does not fail it.
@@ -95,6 +139,7 @@ jobs:
     needs:
       - python
       - test
+      - wheel
     if: always()
     # The gate must run wherever the other jobs run, or it never starts and blocks every PR.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
