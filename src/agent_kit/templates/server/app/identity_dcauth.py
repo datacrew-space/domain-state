@@ -2,6 +2,10 @@
 configures. This is the only module that imports dc_auth; it loads only when `APP_AUTH=dc-auth`, and only the
 `dc-auth` extra installs the package. When the package is renamed, this file is the one place that changes.
 
+Tenancy and attribution use the issuer's immutable user id and never an email address, which can be reassigned. A
+token whose user id is blank, not text or email-like (after NFKC normalisation) is refused with the same 401 as any
+other bad token, and so is one whose claims say the id is not immutable (`user_id_immutable`, dc-auth 0.4.0 on).
+
 Configuration (deployment settings, never code):
 
     APP_AUTH=dc-auth
@@ -12,7 +16,6 @@ Configuration (deployment settings, never code):
 
 from __future__ import annotations
 
-import hashlib
 import logging
 
 from dc_auth import (
@@ -30,20 +33,13 @@ from app.identity import (
     IdentityProvider,
     IdentityRejectedError,
     IdentityUnavailableError,
+    require_stable_id,
 )
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 AGENT_TOKEN_TYPE = "credential"
-
-
-def _actor_id(user_id: str) -> str:
-    """The id writes are attributed to. An issuer that identifies users by email would put an address in the
-    audit trail, so an address is replaced by a stable digest of it."""
-    if "@" in user_id:
-        return "u-" + hashlib.sha256(user_id.lower().encode()).hexdigest()[:32]
-    return user_id
 
 
 class DcAuthIdentity(IdentityProvider):
@@ -57,13 +53,11 @@ class DcAuthIdentity(IdentityProvider):
             raise IdentityUnavailableError("the issuer's keys could not be fetched") from err
         except TokenInvalidError as err:
             raise IdentityRejectedError("token failed verification") from err
-        if not claims.email or not claims.user_id:
-            raise IdentityRejectedError("token carries no tenant")
-        return Identity(
-            actor_id=_actor_id(claims.user_id),
-            scope=claims.email.lower(),
-            agent=claims.token_type == AGENT_TOKEN_TYPE,
-        )
+        # Both the actor and the tenancy are the issuer's immutable user id. The email claim is never read.
+        if getattr(claims, "user_id_immutable", True) is not True:  # a field from dc-auth 0.4.0; absent before
+            raise IdentityRejectedError("the issuer does not vouch that the user id is immutable")
+        user_id = require_stable_id(claims.user_id)
+        return Identity(actor_id=user_id, scope=user_id, agent=claims.token_type == AGENT_TOKEN_TYPE)
 
 
 def build(settings: Settings) -> DcAuthIdentity:

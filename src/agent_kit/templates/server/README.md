@@ -58,9 +58,17 @@ imports no auth library. A provider is one module registered in the entry-point 
   `APP_AUTH_AUDIENCE`, and either `APP_AUTH_ISSUER` with `APP_AUTH_JWKS_URL` or neither (to use the package's
   built-in issuer). The import of the package lives in one file, `app/identity_dcauth.py`.
 
-A person's tenancy (`scope`) is the email claim of their token; agent credentials issued to a person share it. The
-credential an agent runs under for one turn is separate: the app makes it, signs it with `APP_TURN_KEY` and it
-reaches one record for the length of the turn.
+A caller's tenancy (`scope`) and the id its writes are attributed to both come from the token's immutable user id
+(`sub`), never from an email address: an address can be reassigned, and its next holder would otherwise see the
+previous holder's records. Nothing reads an `email` claim. A user id that is blank, not text or email-like (an `@`
+after Unicode NFKC normalisation, so a fullwidth `@` counts) is refused with the same 401 as any bad token. That
+includes a credential whose `sub` is an email address: it is refused on purpose, so such an issuer must issue
+immutable ids to use this app. With `dc-auth`, a claims object that carries `user_id_immutable` (dc-auth 0.4.0 on)
+must have it true; 0.3.1 access tokens, whose user id is an already-validated `sub`, work as they are. To give
+several subjects one tenancy (a person and the agent credentials made for them), the local issuer takes an optional
+`tenant` claim, which is held to the same rules; without it the scope is the subject. The credential an agent runs
+under for one turn is separate: the app makes it, signs it with `APP_TURN_KEY` and it reaches one record for the
+length of the turn.
 
 ## Tests
 

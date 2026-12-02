@@ -37,7 +37,6 @@
 // Local sign-in: this page asks the app's own development issuer for a token. A deployment that configures a
 // real identity provider replaces this block with its own sign-in; everything below uses only `token`.
 const SUBJECT = "dev-user";
-const SCOPE = "dev-user@example.test";
 
 const $ = (id) => document.getElementById(id);
 const uuid = () => crypto.randomUUID();
@@ -64,7 +63,7 @@ async function signIn() {
   const response = await fetch("/local/token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ subject: SUBJECT, scope: SCOPE }),
+    body: JSON.stringify({ subject: SUBJECT }),
   });
   if (!response.ok) throw new Error(`sign-in failed: ${response.status}`);
   token = (await response.json()).access_token;

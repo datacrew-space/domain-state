@@ -51,7 +51,7 @@ async def test_a_turn_is_recorded_and_its_reply_is_kept(running):
 
 async def test_a_turn_on_someone_elses_record_is_a_404_and_runs_nothing(running):
     record_id = await running.create_record(running.headers())
-    stranger = running.headers("person-b", "person-b@example.test")
+    stranger = running.headers("person-b")
 
     response = await start_turn(running, stranger, record_id, "let me in")
 

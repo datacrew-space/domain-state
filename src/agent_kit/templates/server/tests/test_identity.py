@@ -24,7 +24,6 @@ def forged(running: Running, *, headers: dict | None = None, **claims) -> dict[s
         "iss": issuer.issuer,
         "aud": issuer.audience,
         "sub": "person-a",
-        "email": SCOPE,
         "jti": uuid.uuid4().hex,
         "exp": now + 600,
         **claims,
@@ -42,17 +41,65 @@ async def me(running: Running, headers: dict[str, str] | None) -> httpx.Response
 async def test_a_good_token_names_its_holder_and_scope(running):
     response = await me(running, running.headers())
     assert response.status_code == 200
-    assert response.json() == {"actor_id": "person-a", "role": "owner", "scope_id": SCOPE}
+    assert response.json() == {"actor_id": "person-a", "role": "owner", "scope_id": "person-a"}
 
 
 async def test_an_agent_token_has_the_agent_role(running):
-    response = await me(running, running.headers("service-1", agent=True))
+    response = await me(running, running.headers("service-1", SCOPE, agent=True))
     assert response.json()["role"] == "agent:author"
+    assert response.json()["scope_id"] == SCOPE
 
 
-async def test_scope_is_lowercased(running):
-    response = await me(running, forged(running, email="Person-A@Example.Test"))
-    assert response.json()["scope_id"] == "person-a@example.test"
+async def test_a_token_with_no_email_works(running):
+    response = await me(running, forged(running))
+    assert response.status_code == 200
+    assert response.json()["scope_id"] == "person-a"
+
+
+async def test_the_same_email_with_a_different_user_id_cannot_see_the_earlier_users_data(running):
+    first = forged(running, sub="user-1", email="shared@example.test")
+    record_id = await running.create_record(first, scope="user-1")
+    assert (await running.client.get(f"/records/{record_id}", headers=first)).status_code == 200
+
+    reassigned = forged(running, sub="user-2", email="shared@example.test")
+    assert (await running.client.get(f"/records/{record_id}", headers=reassigned)).status_code == 404
+
+
+async def test_the_same_user_id_with_a_changed_email_still_sees_its_own_data(running):
+    before = forged(running, sub="user-1", email="old@example.test")
+    record_id = await running.create_record(before, scope="user-1")
+
+    after = forged(running, sub="user-1", email="new@example.test")
+    assert (await running.client.get(f"/records/{record_id}", headers=after)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"sub": "someone@example.test"},
+        {"sub": "someone＠example.test"},  # a fullwidth @
+        {"sub": "someone﹫example.test"},  # a small commercial at
+        {"sub": "   "},
+        {"sub": 12345},
+        {"tenant": "someone@example.test"},
+        {"tenant": "someone＠example.test"},
+        {"tenant": ""},
+    ],
+    ids=[
+        "email",
+        "fullwidth-at",
+        "small-at",
+        "blank",
+        "not-a-string",
+        "tenant-email",
+        "tenant-fullwidth-at",
+        "tenant-blank",
+    ],
+)
+async def test_an_identifier_that_is_blank_not_text_or_email_like_is_a_401(running, overrides):
+    response = await me(running, forged(running, **overrides))
+    assert response.status_code == 401
+    assert response.json()["detail"] == "invalid or unauthorised token"
 
 
 async def test_no_token_is_a_401(running):
@@ -65,11 +112,10 @@ async def test_no_token_is_a_401(running):
         {"exp": int(time.time()) - 10},
         {"aud": "someone-elses-audience"},
         {"iss": "https://someone-else.example"},
-        {"email": None},
         {"jti": None},
         {"sub": None},
     ],
-    ids=["expired", "wrong-audience", "wrong-issuer", "no-scope", "no-jti", "no-subject"],
+    ids=["expired", "wrong-audience", "wrong-issuer", "no-jti", "no-subject"],
 )
 async def test_a_token_that_is_wrong_in_one_claim_is_a_401(running, overrides):
     response = await me(running, forged(running, **overrides))
@@ -83,7 +129,7 @@ async def test_a_token_that_is_not_an_access_token_is_a_401(running):
 
 async def test_a_token_signed_by_another_key_is_a_401(running):
     other = make_app()[1]
-    stranger = {"Authorization": f"Bearer {other.mint(subject='person-a', scope=SCOPE)}"}
+    stranger = {"Authorization": f"Bearer {other.mint(subject='person-a')}"}
     assert (await me(running, stranger)).status_code == 401
 
 
@@ -95,7 +141,7 @@ async def test_a_tampered_token_is_a_401(running):
 
 
 async def test_an_unsigned_token_is_a_401(running):
-    unsigned = jwt.encode({"sub": "person-a", "email": SCOPE}, key="", algorithm="none")
+    unsigned = jwt.encode({"sub": "person-a"}, key="", algorithm="none")
     assert (await me(running, {"Authorization": f"Bearer {unsigned}"})).status_code == 401
 
 
@@ -107,12 +153,12 @@ async def test_a_person_sees_only_their_own_scope(running):
     assert (await running.client.get(f"/records/{record_id}", headers=running.headers())).status_code == 200
     # the same person, with an agent credential of their own scope, sees it too
     assert (
-        await running.client.get(f"/records/{record_id}", headers=running.headers("bot", agent=True))
+        await running.client.get(f"/records/{record_id}", headers=running.headers("bot", SCOPE, agent=True))
     ).status_code == 200
 
 
 async def test_the_local_token_route_answers_this_machine(running):
-    response = await running.client.post("/local/token", json={"subject": "dev", "scope": SCOPE})
+    response = await running.client.post("/local/token", json={"subject": "dev"})
     assert response.status_code == 200
     assert response.json()["token_type"] == "Bearer"
 
@@ -121,14 +167,14 @@ async def test_the_local_token_route_refuses_a_caller_that_is_not_on_this_machin
     app, _ = make_app()
     transport = httpx.ASGITransport(app=app, client=("203.0.113.9", 4000))
     async with httpx.AsyncClient(transport=transport, base_url="http://app.test") as client:
-        response = await client.post("/local/token", json={"subject": "dev", "scope": SCOPE})
+        response = await client.post("/local/token", json={"subject": "dev"})
     assert response.status_code == 403
     assert "access_token" not in response.text
 
 
 async def test_the_local_token_route_refuses_a_request_that_came_through_a_proxy(running):
     response = await running.client.post(
-        "/local/token", json={"subject": "dev", "scope": SCOPE}, headers={"X-Forwarded-For": "198.51.100.7"}
+        "/local/token", json={"subject": "dev"}, headers={"X-Forwarded-For": "198.51.100.7"}
     )
     assert response.status_code == 403
 
@@ -155,3 +201,8 @@ def test_the_core_modules_import_no_auth_library():
         text = (Path(__file__).parent.parent / "app" / module).read_text(encoding="utf-8")
         imports = [line for line in text.splitlines() if line.startswith(("import ", "from "))]
         assert not [line for line in imports if any(name in line for name in names)], module
+
+
+async def test_the_local_token_route_refuses_an_email_as_subject_or_tenant(running):
+    for body in ({"subject": "dev@example.test"}, {"subject": "dev", "tenant": "dev@example.test"}):
+        assert (await running.client.post("/local/token", json=body)).status_code == 422

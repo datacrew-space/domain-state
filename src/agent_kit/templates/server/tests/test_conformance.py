@@ -22,7 +22,7 @@ def setup():
     app, issuer = make_app()
 
     def bearer(subject: str, scope: str, *, agent: bool = False) -> dict[str, str]:
-        return {"Authorization": f"Bearer {issuer.mint(subject=subject, scope=scope, agent=agent)}"}
+        return {"Authorization": f"Bearer {issuer.mint(subject=subject, tenant=scope, agent=agent)}"}
 
     profile = ConformanceProfile(
         actors={

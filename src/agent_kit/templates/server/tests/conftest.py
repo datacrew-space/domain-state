@@ -16,8 +16,8 @@ from app.identity_local import LocalIdentity, LocalIssuer
 from app.main import build_app, open_store
 from app.settings import Settings
 
-SCOPE = "person-a@example.test"
-OTHER_SCOPE = "person-b@example.test"
+SCOPE = "person-a"
+OTHER_SCOPE = "person-b"
 
 
 @dataclass
@@ -26,8 +26,8 @@ class Running:
     issuer: LocalIssuer
     client: httpx.AsyncClient
 
-    def headers(self, subject: str = "person-a", scope: str = SCOPE, *, agent: bool = False) -> dict[str, str]:
-        token = self.issuer.mint(subject=subject, scope=scope, agent=agent)
+    def headers(self, subject: str = "person-a", tenant: str | None = None, *, agent: bool = False) -> dict[str, str]:
+        token = self.issuer.mint(subject=subject, tenant=tenant, agent=agent)
         return {"Authorization": f"Bearer {token}"}
 
     async def create_record(self, headers: dict[str, str], scope: str = SCOPE, title: str = "A record") -> str:

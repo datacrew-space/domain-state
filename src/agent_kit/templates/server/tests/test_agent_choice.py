@@ -15,13 +15,13 @@ from app.settings import SettingsError, from_environ
 from tests.fake_openai import build_fake_openai
 from tests.support import WAIT_SECONDS, serve
 
-SCOPE = "someone@example.test"
+SCOPE = "someone"
 
 
 async def one_turn(app, text: str) -> list[dict]:
     """Sign in with the app's own local issuer, make a record, run a turn and return the record's transcript."""
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.test") as client:
-        token = (await client.post("/local/token", json={"subject": "someone", "scope": SCOPE})).json()["access_token"]
+        token = (await client.post("/local/token", json={"subject": "someone"})).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
         created = await client.post(
             "/records", headers=headers, json={"op_id": uuid.uuid4().hex, "scope_id": SCOPE, "data": {"title": "t"}}

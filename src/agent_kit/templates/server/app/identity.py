@@ -10,6 +10,7 @@ provider or an auth library.
 from __future__ import annotations
 
 import logging
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -34,15 +35,27 @@ class Identity:
     """What a verified token says about its holder."""
 
     actor_id: str
-    """A stable id for the principal, never an email address (it is what writes are attributed to)."""
+    """The principal's immutable user id, never an email address (it is what writes are attributed to)."""
     scope: str
-    """The tenancy: a person and the agent credentials made for them share one scope and see the same records."""
+    """The tenancy: a person and the agent credentials made for them share one scope and see the same records.
+    It derives from an immutable id (by default the user id itself), never from an email, which can be reassigned."""
     agent: bool = False
     """True for a service or agent credential, false for a person."""
 
 
 class IdentityRejectedError(Exception):
     """The token failed verification: a 401."""
+
+
+def require_stable_id(value: object) -> str:
+    """`value` if it can serve as an immutable id, else `IdentityRejectedError`. Blank, not text, or email-like
+    (an `@` after NFKC normalisation, so a fullwidth or small-form `@` counts) is refused: an address can be
+    reassigned to someone else, and whoever holds it next would then inherit the earlier holder's records."""
+    if not isinstance(value, str) or not value.strip():
+        raise IdentityRejectedError("token has no usable user id")
+    if "@" in unicodedata.normalize("NFKC", value):
+        raise IdentityRejectedError("a user id may not be an email address")
+    return value
 
 
 class IdentityUnavailableError(Exception):

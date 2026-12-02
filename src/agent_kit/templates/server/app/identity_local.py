@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.identity import Identity, IdentityProvider, IdentityRejectedError
+from app.identity import Identity, IdentityProvider, IdentityRejectedError, require_stable_id
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -28,7 +28,10 @@ DEFAULT_AUDIENCE = "app-local"
 TOKEN_TYPE = "at+jwt"
 DEFAULT_TTL_SECONDS = 3600
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
-_REQUIRED_CLAIMS = ["exp", "iss", "aud", "sub", "jti", "email"]
+_REQUIRED_CLAIMS = ["exp", "iss", "aud", "sub", "jti"]
+TENANT_CLAIM = "tenant"
+"""Optional: a tenancy shared by several subjects (a person and the agent credentials made for them). Without it
+the scope is the subject. Never an email."""
 
 
 class LocalIssuer:
@@ -47,20 +50,30 @@ class LocalIssuer:
         """The public key set, in the shape an issuer publishes at its key-set URL."""
         return self._jwks
 
-    def mint(self, *, subject: str, scope: str, agent: bool = False, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> str:
-        """A signed access token for `subject`, acting in tenancy `scope` (carried in the `email` claim, the claim
-        the real issuer's tokens carry the tenant in)."""
+    def mint(
+        self,
+        *,
+        subject: str,
+        tenant: str | None = None,
+        agent: bool = False,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        extra_claims: dict[str, Any] | None = None,
+    ) -> str:
+        """A signed access token for `subject`. It acts in tenancy `tenant` when one is given, else in its own
+        (the scope is the subject). `extra_claims` are added as they are."""
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": self.issuer,
             "aud": self.audience,
             "sub": subject,
-            "email": scope,
             "jti": uuid.uuid4().hex,
             "iat": now,
             "exp": now + ttl_seconds,
             "agent": agent,
         }
+        if tenant is not None:
+            claims[TENANT_CLAIM] = tenant
+        claims.update(extra_claims or {})
         return jwt.encode(claims, self._key, algorithm="RS256", headers={"kid": self.key_id, "typ": TOKEN_TYPE})
 
 
@@ -85,10 +98,9 @@ class LocalIdentity(IdentityProvider):
             )
         except (jwt.PyJWTError, KeyError) as err:
             raise IdentityRejectedError("token failed verification") from err
-        scope = claims["email"]
-        if not isinstance(scope, str) or not scope:
-            raise IdentityRejectedError("token has no scope")
-        return Identity(actor_id=claims["sub"], scope=scope.lower(), agent=claims.get("agent") is True)
+        actor_id = require_stable_id(claims["sub"])
+        scope = require_stable_id(claims[TENANT_CLAIM]) if TENANT_CLAIM in claims else actor_id
+        return Identity(actor_id=actor_id, scope=scope, agent=claims.get("agent") is True)
 
     def routes(self) -> APIRouter:
         router = APIRouter()
@@ -103,7 +115,7 @@ class LocalIdentity(IdentityProvider):
                 logger.warning("refused a local token request that did not come from this machine")
                 raise HTTPException(status_code=403, detail="local sign-in is for callers on this machine only")
             return {
-                "access_token": self.issuer.mint(subject=body.subject, scope=body.scope, agent=body.agent),
+                "access_token": self.issuer.mint(subject=body.subject, tenant=body.tenant, agent=body.agent),
                 "token_type": "Bearer",
             }
 
@@ -112,7 +124,7 @@ class LocalIdentity(IdentityProvider):
 
 class TokenRequest(BaseModel):
     subject: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
-    scope: str = Field(min_length=1, max_length=200)
+    tenant: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
     agent: bool = False
 
 
