@@ -9,7 +9,7 @@ metadata:
 # use-domain-state-api
 
 Role: **standalone**, loaded by an agent while it works on a conforming API. The
-API's own generated skill (from [domain-state: src/domain_state/skillgen.py](https://github.com/jaewilson07/domain-state/blob/main/src/domain_state/skillgen.py))
+API's own generated skill (from [domain-state: src/domain_state/skillgen.py](https://github.com/datacrew-space/domain-state/blob/main/src/domain_state/skillgen.py))
 and its OpenAPI list the tool names, verbs and field lists for that domain. This
 skill holds only what is true for every conforming domain, and never restates
 per-domain names or fields. Read the generated skill first when one exists.
