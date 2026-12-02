@@ -35,6 +35,10 @@ dc-auth = "app.identity_dcauth:build"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# Lets the domain-state line above name a path or wheel (`--domain-state "domain-state @ file:///..."`).
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 

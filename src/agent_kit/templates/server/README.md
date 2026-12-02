@@ -1,6 +1,6 @@
 # __APP_PROJECT__
 
-A [domain-state](https://github.com/datacrew-space/domain-state) server that a person and an agent edit together.
+A domain-state server that a person and an agent edit together.
 It was made by `python -m agent_kit.instantiate`. The domain is in `app/domain.py`; everything else is wiring that
 you can leave alone until you need to change it.
 

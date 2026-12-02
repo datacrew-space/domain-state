@@ -9,8 +9,16 @@
   passes it for you. A custom `SourceResolver` must accept the third argument; `FakeSourceResolver` already does.
   `DomainService.complete_pending` passes the `ctx` it was given, which may carry a system principal.
 
+### Changed
+
+- Starting a turn checks access before it validates the body, so a caller who may not see the aggregate gets 404 for any body
+  (it was 422 for a malformed one). `StartTurnRequest` accepts and ignores an optional `base_version`.
+
 ### Added
 
+- `python -m agent_kit.instantiate` (script `agent-kit-new`) and the server template it copies (#48): a domain-state app with an
+  agent chosen by configuration, identity behind a port (local development issuer by default, optional `dc-auth` extra),
+  its own tests and a real-browser turn. See `docs/agent-kit/contract.md` section 10.
 - `agent_kit.plugins`: the inline `openai_compatible` agent plugin (#46) and `load_agent`, which builds the plugin named in
   configuration from the `agent_kit.agents` entry-point group. See `docs/agent-kit/contract.md` section 9.
 - `AggregateType.outline_extras(model)` (#27, R26): an `Outline` subclass plus a function `(state) -> dict` that adds
