@@ -6,7 +6,7 @@ NOTHING` for a create), frame inserts and the commit's outbox entries land toget
 (R32, R36). `claim_outbox` stamps the lease with one `UPDATE` over rows picked `FOR UPDATE SKIP LOCKED`, so
 concurrent relays never claim the same entry within one lease. Compaction is detected, not stored, as in
 `SqliteStore`. The pool is opened lazily on first use, so the constructor is synchronous. An extension that keeps
-its own tables beside these (the mdrag extra's `ds_`-prefixed ledger tables) uses the pool `open()` returns, whose
+its own tables beside these (an optional extra's `ds_`-prefixed ledger tables) uses the pool `open()` returns, whose
 connections already have the store's `schema` on their search_path.
 """
 

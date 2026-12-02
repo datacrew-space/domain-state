@@ -51,7 +51,7 @@ class OpRecord(BaseModel):
 
 class OutboxEntry(BaseModel):
     """One message to deliver after the commit that wrote it (R32). `topic` picks the handler ("frames" for
-    event publishing, "citation_mirror" for the mdrag mirror); `key` is the consumer's idempotency key, since
+    event publishing, "citation_mirror" for the knowledge-base mirror); `key` is the consumer's idempotency key, since
     delivery is at-least-once. `attempts` and `claimed_until` are maintained by the store's claim."""
 
     id: str
