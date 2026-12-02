@@ -20,6 +20,21 @@ HUNG = object()
 """A response step: the endpoint accepts the request and then never sends a byte."""
 
 
+@dataclass(frozen=True)
+class Stall:
+    """A response step: stream `chunks` (a start, then silence forever), as an endpoint that hangs mid-reply does."""
+
+    chunks: Sequence[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class Slow:
+    """A response step: stream `chunks` with `gap` seconds between them, finishing normally."""
+
+    chunks: Sequence[dict[str, Any]]
+    gap: float
+
+
 def sse(payload: dict[str, Any] | str) -> bytes:
     return b"data: " + (payload if isinstance(payload, str) else json.dumps(payload)).encode() + b"\n\n"
 
@@ -48,15 +63,16 @@ def tool_chunks(*calls: tuple[str, str, dict[str, Any]], split: int = 3) -> list
 
 
 class _Body(httpx.AsyncByteStream):
-    def __init__(self, parts: Sequence[bytes], *, hang_after: bool = False) -> None:
+    def __init__(self, parts: Sequence[bytes], *, hang_after: bool = False, gap: float = 0.0) -> None:
         self.parts = list(parts)
         self.hang_after = hang_after
+        self.gap = gap
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for part in self.parts:
             yield part
-            await asyncio.sleep(0)
+            await asyncio.sleep(self.gap)
         if self.hang_after:
             await asyncio.Event().wait()
 
@@ -86,7 +102,12 @@ class FakeEndpoint:
             await asyncio.Event().wait()
         if isinstance(step, httpx.Response):
             return step
-        body = _Body([*(sse(c) for c in step), sse("[DONE]")])
+        if isinstance(step, Stall):
+            body = _Body([sse(c) for c in step.chunks], hang_after=True)
+        elif isinstance(step, Slow):
+            body = _Body([*(sse(c) for c in step.chunks), sse("[DONE]")], gap=step.gap)
+        else:
+            body = _Body([*(sse(c) for c in step), sse("[DONE]")])
         self.streams.append(body)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
 
