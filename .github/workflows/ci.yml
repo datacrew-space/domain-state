@@ -96,7 +96,10 @@ jobs:
     timeout-minutes: 10
 
     steps:
+      # The branch head, not the test merge of it: the wheel is named by the commit it is built from.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/setup-python@v5
         with:
@@ -104,7 +107,7 @@ jobs:
 
       - name: Build wheel
         run: |
-          pip install build
+          pip install build==1.6.1
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build --wheel
 
       - name: Check the wheel carries both packages, then write its sha256
@@ -121,7 +124,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ github.sha }}
+          name: wheel-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             dist/*.whl
             dist/*.sha256
