@@ -1068,8 +1068,11 @@ async def test_a_credential_port_that_hangs_does_not_hang_authenticate(world, ru
 
     runner = make(runners, world, FakeAgent(scripted_reply("x")), store_deadline=timedelta(milliseconds=50))
     runner.credentials = HangingVerify(KEY, world.clock, agent_id="agent-kit", agent_role="agent:author")
+    loop = asyncio.get_running_loop()
+    began = loop.time()
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(runner.authenticate("ak1.a.b", aggregate=room_ref(world)), TIMEOUT)
+        await asyncio.wait_for(runner.authenticate("ak1.a.b", aggregate=room_ref(world)), 1)
+    assert loop.time() - began < 0.5, "the runner's own deadline fired, not the caller's"
 
 
 # --- housekeeping -----------------------------------------------------------------------------------------
