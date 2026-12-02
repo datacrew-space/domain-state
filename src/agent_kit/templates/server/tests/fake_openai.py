@@ -1,7 +1,7 @@
 """A fake OpenAI-compatible chat-completions endpoint, so a turn can run with no model and no network.
 
 On the first request of a turn it asks for one tool call (it picks, from the tools it was offered, the one whose
-name ends in `create_entry`); once the conversation holds that tool's result it streams `reply` as the answer.
+name ends in `create_entries`); once the conversation holds that tool's result it streams `reply` as the answer.
 `requests` keeps every request body, so a test can see what the app sent."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-TOOL_SUFFIX = "create_entry"
+TOOL_SUFFIX = "create_entries"
 
 
 def _chunk(delta: dict[str, Any], finish: str | None = None) -> str:
@@ -47,7 +47,7 @@ def build_fake_openai(*, reply: str = "Done: I added an entry.", entry_title: st
                 names = [name for name in offered if name.endswith(TOOL_SUFFIX)]
                 if not names:
                     raise HTTPException(status_code=400, detail=f"no tool ending in {TOOL_SUFFIX!r} was offered")
-                arguments = json.dumps(app.state.tool_arguments(messages, entry_title))
+                arguments = json.dumps({"data": {"title": entry_title}})
                 function = {"name": names[0], "arguments": arguments}
                 yield _chunk(
                     {
@@ -60,5 +60,4 @@ def build_fake_openai(*, reply: str = "Done: I added an entry.", entry_title: st
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 
-    app.state.tool_arguments = lambda messages, title: {"title": title}
     return app
