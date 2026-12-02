@@ -204,7 +204,7 @@ async def test_the_endpoint_key_is_sent_as_a_bearer_token_only_when_configured(r
     keyed = rig([text_chunks("ok")], api_key="sk-test-not-a-real-key")  # pragma: allowlist secret
     await keyed.turn()
     assert keyed.endpoint.requests[0].headers["authorization"] == "Bearer sk-test-not-a-real-key"
-    assert "sk-test" not in repr(OpenAICompatibleConfig(base_url=BASE_URL, model="m", api_key="sk-test-x"))
+    assert "sk-test" not in repr(keyed.runner.agent.config), "the key is a secret string in the config's repr"
 
     open_ = rig([text_chunks("ok")])
     await open_.turn()
