@@ -7,6 +7,8 @@ background task owned by the runner, so a client that disconnects does not end i
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Iterable, Sequence
@@ -42,6 +44,7 @@ from agent_kit.port import (
 from agent_kit.turns.events import TurnEnded, TurnEnvelope, TurnEvent, TurnStarted
 from agent_kit.turns.locks import RenewableTurnLock
 from domain_state.errors import (
+    DependencyUnavailableError,
     DomainError,
     IdempotencyMismatchError,
     NotFoundError,
@@ -54,6 +57,12 @@ from domain_state.turns import Turn
 from domain_state.types import ActorKind, Principal
 
 logger = logging.getLogger(__name__)
+
+
+def _digest(token: str) -> str:
+    """What a run record keeps of its lock token: the token itself never leaves the process that holds it."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
 
 _T = TypeVar("_T")
 
@@ -304,12 +313,13 @@ class TurnRunner:
         started = False
         try:
             await self._renew(held)
-            await self._stall_leftovers(type_name, aggregate_id)
+            await self._stall_leftovers(type_name, aggregate_id, strict=True)
             before = await self._run_records(type_name, aggregate_id)
             run_id = await self._write_start(type_name, aggregate_id, principal, op_id)
             if run_id in before:
                 started = True  # not ours to fail: the run is the original one
                 return await self._replayed(type_name, aggregate_id, run_id, held)
+            await self._bind_lock(type_name, aggregate_id, run_id, held)
             credential = await self.credentials.mint(
                 principal, AggregateRef(type=type_name, id=aggregate_id), run_id, self.config.credential_ttl
             )
@@ -391,17 +401,14 @@ class TurnRunner:
             raise self._refuse(RefusalReason.wrong_run)
         if record.get("status") != "running":
             raise self._refuse(RefusalReason.run_ended)
-        key = self._lock_key(aggregate)
-        if await self._within(self._lock.holder(key, now=self.service.clock.now())) is None:
-            # The record still says running but no turn holds the aggregate: its end could not be recorded, or
-            # its owner died and the lock lapsed. Refused in every process, with no sweep needed.
+        holder = await self._within(self.service.turn_holder(aggregate.type, aggregate.id))
+        digest = record.get("lock_digest")
+        if holder is None or not isinstance(digest, str) or not hmac.compare_digest(_digest(holder), digest):
+            # The record still says running but this run no longer holds the aggregate: nobody does (its end
+            # could not be recorded, or its owner died and the lock lapsed) or a different turn does. Refused in
+            # every process, with no sweep needed.
             raise self._refuse(RefusalReason.run_ended)
         return claims
-
-    def _lock_key(self, aggregate: AggregateRef) -> str:
-        """The key `DomainService.begin_turn` locks an aggregate under (`<type name>:<id>`); the service exposes
-        it only on the `Turn` it returns, and a process that does not own the turn has none."""
-        return f"{self.service.domain.type(aggregate.type).name}:{aggregate.id}"
 
     @staticmethod
     def _refuse(reason: RefusalReason) -> CredentialRefusedError:
@@ -657,6 +664,20 @@ class TurnRunner:
     def _op(self, op_id: str | None = None) -> OpContext:
         return OpContext(principal=self.system_principal, op_id=op_id or uuid.uuid4().hex)
 
+    async def _bind_lock(self, type_name: str, aggregate_id: str, run_id: str, held: Turn) -> None:
+        """Tie the run to the lock it holds, by the digest of the token (never the token)."""
+        await self._within(
+            self.service.call_verb(
+                type_name,
+                aggregate_id,
+                "bind_turn_lock",
+                self._op(f"turn-bind:{run_id}"),
+                collection=self.config.runs_collection,
+                item_id=run_id,
+                args={"lock_digest": _digest(held.token)},
+            )
+        )
+
     async def _write_start(self, type_name: str, aggregate_id: str, principal: Principal, op_id: str | None) -> str:
         result = await self._within(
             self.service.call_verb(
@@ -738,18 +759,27 @@ class TurnRunner:
         self._unrecorded = {run_id: expires for run_id, expires in self._unrecorded.items() if expires > now}
         self._unrecorded[turn.run_id] = turn.expires_at
 
-    async def _stall_leftovers(self, type_name: str, aggregate_id: str) -> list[str]:
-        """Fail every `running` record. Only valid while holding the aggregate's lock: then they are dead turns."""
+    async def _stall_leftovers(self, type_name: str, aggregate_id: str, *, strict: bool = False) -> list[str]:
+        """Fail every `running` record. Only valid while holding the aggregate's lock: then they are dead turns.
+        With `strict` (a start), a record that cannot be failed raises `DependencyUnavailableError`: a new turn
+        must not run over a run that still says `running`."""
         state = (await self._within(self.service.get(type_name, aggregate_id, self.system_principal))).aggregate
         stalled = []
+        unrecorded = []
         for item in state.get(self.config.runs_collection, []):
-            if (
-                item.get("status") == "running"
-                and await self._finish_record(type_name, aggregate_id, item["id"], "failed", STALLED, None)
-                == "recorded"
-            ):
+            if item.get("status") != "running":
+                continue
+            written = await self._finish_record(type_name, aggregate_id, item["id"], "failed", STALLED, None)
+            if written == "recorded":
                 stalled.append(item["id"])
                 logger.warning("run %s on %s %s was stalled by a dead turn", item["id"], type_name, aggregate_id)
+            elif written == "unrecorded":
+                unrecorded.append(item["id"])
+        if strict and unrecorded:
+            raise DependencyUnavailableError(
+                f"run {unrecorded[0]} on {type_name} {aggregate_id} could not be marked stalled",
+                hint="The store is not taking writes; retry the turn shortly.",
+            )
         return stalled
 
     def _latest_ref(self, state: dict[str, Any]) -> str | None:

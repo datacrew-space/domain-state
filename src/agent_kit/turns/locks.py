@@ -9,21 +9,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Protocol, runtime_checkable
 
-from domain_state.ports import TurnLock
+from domain_state.ports import InspectableTurnLock
 from domain_state.turns import InMemoryTurnLock
 
 
 @runtime_checkable
-class RenewableTurnLock(TurnLock, Protocol):
+class RenewableTurnLock(InspectableTurnLock, Protocol):
+    """An `InspectableTurnLock` (`holder`: who holds a key, for `DomainService.turn_holder`) that also renews."""
+
     async def renew(self, key: str, token: str, *, ttl: timedelta, now: datetime) -> bool:
         """Move the expiry of `key` to `now + ttl` if `token` still holds it. False when it does not (the lock
         lapsed and may have been taken by another holder)."""
-        ...
-
-    async def holder(self, key: str, *, now: datetime) -> str | None:
-        """The token currently holding `key`, or None when it is free or its expiry has passed. A read only: it
-        never takes, moves or frees the lock. Any process sharing the backend sees the same answer, which is how a
-        credential is refused everywhere once its turn no longer holds the lock."""
         ...
 
 
@@ -37,10 +33,3 @@ class RenewableInMemoryTurnLock(InMemoryTurnLock):
                 return False
             self._held[key] = (token, now + ttl)
             return True
-
-    async def holder(self, key: str, *, now: datetime) -> str | None:
-        async with self._lock:
-            held = self._held.get(key)
-            if held is None or held[1] <= now:
-                return None
-            return held[0]

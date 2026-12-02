@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from domain_state.errors import NotFoundError, TurnInProgressError
+from domain_state.errors import NotFoundError, TurnInProgressError, TurnLockNotInspectableError
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
 from domain_state.turns import InMemoryTurnLock
@@ -80,3 +80,24 @@ async def test_in_memory_lock_only_releases_its_own_holder(clock):
     assert await lock.acquire("k", ttl=timedelta(minutes=1), now=clock.now()) is None
     await lock.release("k", first)
     assert await lock.acquire("k", ttl=timedelta(minutes=1), now=clock.now()) is not None
+
+
+async def test_turn_holder_names_the_current_holder_and_nothing_once_it_is_gone(estimates, estimate, clock):
+    assert await estimates.turn_holder("estimate", estimate) is None
+    held = await estimates.begin_turn("estimate", estimate, AGENT)
+    assert await estimates.turn_holder("estimate", estimate) == held.token
+    await estimates.end_turn("estimate", estimate, held.token, AGENT)
+    assert await estimates.turn_holder("estimate", estimate) is None
+
+
+async def test_turn_holder_needs_a_lock_that_can_report_its_holder(store, clock, estimate):
+    class Opaque:
+        async def acquire(self, key, *, ttl, now):
+            return "t"
+
+        async def release(self, key, token):
+            return None
+
+    service = DomainService(estimate_domain.domain, store, AllowAllAuthorizer(), clock=clock, turn_lock=Opaque())
+    with pytest.raises(TurnLockNotInspectableError):
+        await service.turn_holder("estimate", estimate)

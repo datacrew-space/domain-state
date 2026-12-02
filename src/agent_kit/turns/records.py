@@ -20,7 +20,7 @@ from domain_state.standard_items import RunRecord
 from domain_state.types import ActorKind, Concurrency
 
 TURN_KIND = "turn"
-SYSTEM_VERBS = frozenset({"start_turn_run", "append_transcript"})
+SYSTEM_VERBS = frozenset({"start_turn_run", "bind_turn_lock", "append_transcript"})
 """Root verbs only the runner may call. A tool surface never offers them (nor any write to the collections of
 `TurnRun` and `TranscriptItem` items)."""
 _END = ("finished_at", "duration_ms", "error_code", "conversation_ref")
@@ -44,6 +44,9 @@ class TurnRun(RunRecord):
     """`actor_id` of the person whose turn it is."""
     conversation_ref: str | None = derived(None)
     """What the agent returned in `Done`; None while running and on failure."""
+    lock_digest: str | None = None
+    """SHA-256 (hex) of the lock token this run holds. A credential is honoured only while the lock's holder
+    hashes to this. The token itself is never stored."""
 
 
 class StartTurnRunArgs(BaseModel):
@@ -51,6 +54,12 @@ class StartTurnRunArgs(BaseModel):
 
     agent: str = Field(min_length=1)
     started_by: str = Field(min_length=1)
+
+
+class BindTurnLockArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lock_digest: str = Field(min_length=64, max_length=64, pattern="^[0-9a-f]{64}$")
 
 
 class FinishTurnRunArgs(BaseModel):
@@ -80,6 +89,15 @@ def register_turn_runs(at: AggregateType, *, collection: str = "runs") -> None:
             {"kind": TURN_KIND, "agent": args.agent, "started_by": args.started_by, "queued_at": draft.now},
         )
         draft.transition("start", fields={"started_at": draft.now}, collection=collection, item_id=run_id)
+
+    @at.verb("bind_turn_lock", collection=collection, args=BindTurnLockArgs, concurrency=Concurrency.commutative)
+    def bind_turn_lock(draft, args: BindTurnLockArgs) -> None:
+        """Tie a running turn to the lock it holds (the digest of its token), so its credential is honoured only
+        while that same lock holder is current. Written once, right after `start_turn_run`."""
+        run: TurnRun = draft.target
+        if run.status != "running" or run.lock_digest is not None:
+            raise GuardFailedError("only a running turn that is not yet bound can be bound to its lock")
+        draft.update({"lock_digest": args.lock_digest})
 
     @at.verb("finish_turn_run", collection=collection, args=FinishTurnRunArgs, concurrency=Concurrency.commutative)
     def finish_turn_run(draft, args: FinishTurnRunArgs) -> None:

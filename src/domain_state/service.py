@@ -25,6 +25,7 @@ from domain_state.errors import (
     OpRecordTakenError,
     RefBrokenError,
     TurnInProgressError,
+    TurnLockNotInspectableError,
     ValidationFailedError,
     VersionConflictError,
     VersionRequiredError,
@@ -66,6 +67,7 @@ from domain_state.ports import (
     EventSink,
     EventSinkHandler,
     IdFactory,
+    InspectableTurnLock,
     OpRecord,
     OutboxEntry,
     OutboxHandler,
@@ -653,6 +655,16 @@ class DomainService:
         at = self.domain.type(type_name)
         await self._load(at, aggregate_id, principal, write=True)
         await self.turn_lock.release(self._turn_key(at, aggregate_id), token)
+
+    async def turn_holder(self, type_name: str, aggregate_id: str) -> str | None:
+        """The token of the turn that holds this aggregate's lock right now, or None when none does (free or
+        lapsed). A read of the lock, no authorization: it names a holder, so callers must not expose the value.
+        Compare it to the token a turn was given by `begin_turn` to ask whether that turn is the current holder.
+        Raises `TurnLockNotInspectableError` when `turn_lock` has no `holder`."""
+        at = self.domain.type(type_name)
+        if not isinstance(self.turn_lock, InspectableTurnLock):
+            raise TurnLockNotInspectableError("the service's turn lock cannot report who holds a key")
+        return await self.turn_lock.holder(self._turn_key(at, aggregate_id), now=self.clock.now())
 
     @staticmethod
     def _turn_key(at: AggregateType, aggregate_id: str) -> str:

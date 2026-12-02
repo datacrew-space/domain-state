@@ -41,7 +41,13 @@ from agent_kit.turns import (
     TurnRunner,
     TurnStream,
 )
-from domain_state.errors import DomainError, GuardFailedError, NotFoundError, TurnInProgressError
+from domain_state.errors import (
+    DependencyUnavailableError,
+    DomainError,
+    GuardFailedError,
+    NotFoundError,
+    TurnInProgressError,
+)
 from domain_state.ops import OpContext
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
@@ -972,6 +978,66 @@ async def test_a_credential_is_refused_when_the_lock_lapsed_though_the_record_sa
     world.clock.advance(seconds=121)  # the heartbeat limit: the lock lapses
     assert [r["status"] for r in await world.runs()] == ["running"]
     assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+
+
+async def test_a_credential_is_refused_once_a_different_turn_holds_the_lock(world, runners):
+    """B1: "some turn holds the lock" is not "this turn holds it". Run X dies and its lock lapses; another turn
+    takes the lock before anyone marked X stalled. X's credential is refused, in every process."""
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    dead = world.runner(FakeAgent([Callback(grab), Hang()], tool_mode="remote"))
+    await start(dead, world)
+    await asyncio.sleep(0)
+    await dead.aclose()
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("x")))
+    assert (await other.authenticate(captured["token"], aggregate=room_ref(process))).run_id
+    world.clock.advance(seconds=121)  # X's lock lapses
+    successor = await world.service.begin_turn("room", world.room, OWNER)  # a new holder; X is not yet stalled
+    assert [r["status"] for r in await world.runs()] == ["running"]
+    assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+    assert await refusal_of(dead, captured["token"], world) is RefusalReason.run_ended
+    await world.service.end_turn("room", world.room, successor.token, OWNER)
+
+
+async def test_a_start_is_refused_when_the_run_left_behind_cannot_be_marked_stalled(world, runners):
+    """B1: X's end is not on record and the store will not take the stall write either. A new run must not start
+    over X (that would leave two `running` records while the new run holds the lock): it gets 503 and X's
+    credential stays refused."""
+    broken = BrokenEnd(world, "raise")
+    captured = {}
+
+    async def grab(tools) -> None:
+        captured["token"] = tools.credential
+
+    first = make(runners, world, FakeAgent([Callback(grab), *scripted_reply("one")], tool_mode="remote"))
+    assert (await ended(await start(first, world))).error_code == END_UNRECORDED
+    second = make(runners, world, FakeAgent(scripted_reply("two")))
+    with pytest.raises(DependencyUnavailableError):
+        await start(second, world)
+    assert [r["status"] for r in await world.runs()] == ["running"], "no second run was written"
+    process = world.fresh_process()
+    other = make(runners, process, FakeAgent(scripted_reply("x")))
+    assert await refusal_of(other, captured["token"], process) is RefusalReason.run_ended
+    broken.heal()
+    assert (await ended(await start(second, world))).status == "completed"
+
+
+async def test_a_run_keeps_a_digest_of_its_lock_token_never_the_token(world, runners):
+    seen = {}
+
+    async def look(tools) -> None:
+        held = await world.service.turn_holder("room", world.room)
+        seen["token"] = held
+        seen["state"] = repr(await world.state())
+
+    runner = make(runners, world, FakeAgent([Callback(look), *scripted_reply("one")], tool_mode="remote"))
+    await ended(await start(runner, world))
+    assert seen["token"] is not None and seen["token"] not in seen["state"]
+    assert "lock_digest" in seen["state"]
 
 
 async def test_a_lock_backend_that_hangs_on_the_holder_query_does_not_accept(world, runners):
