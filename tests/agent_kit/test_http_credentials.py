@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from agent_kit.http import create_agent_app
+from agent_kit.inprocess import acting_under
 from agent_kit.port import AggregateRef, RemoteTools, TurnInput
 from agent_kit.testing import Callback, FakeAgent, scripted_reply
 from agent_kit.turns import TurnConfig, TurnRunner
@@ -137,9 +138,13 @@ async def expired(setup: Setup) -> str:
 
 
 async def other_user(setup: Setup) -> str:
-    """Minted for a different person's turn: the run it names is not a run of this aggregate."""
+    """A live credential of a real run of a different person, on another room."""
     stranger = Principal(actor_id="u-stranger", actor_kind=ActorKind.human, role="owner")
-    return await mint(setup, stranger, "run-of-a-stranger")
+    other = await setup.world.another_room("Strangers")
+    stream = await setup.runner.start("room", other, stranger, TurnInput(text="not yours"))
+    await setup.held.arrivals(2)
+    assert stream.run_id != setup.run_id
+    return setup.held.token(1)
 
 
 async def other_run(setup: Setup) -> str:
@@ -259,3 +264,24 @@ async def test_nothing_secret_reaches_the_logs(setup, caplog):
     for secret in (token, payload, token[:-3], "PROMPT-TEXT-7731", "REPLY-TEXT-4482"):
         assert secret not in text, secret
     assert "credential refused" in text, "the server log keeps the reason"
+
+
+async def test_an_in_process_call_cannot_reach_an_aggregate_other_than_its_turns(setup):
+    """B3: tool calls carry verified claims instead of a token; those claims name one aggregate, and the credential
+    dependency refuses any other, with the same uniform 401."""
+    claims = (
+        await setup.world.credentials.mint(
+            OWNER, AggregateRef(type="room", id=setup.world.room), "run-direct", setup.runner.config.credential_ttl
+        )
+    ).claims
+    other = await setup.world.another_room("Elsewhere")
+    with acting_under(claims):
+        assert_uniform_refusal(await setup.client.get(setup.url(room=other)))
+        assert_uniform_refusal(
+            await setup.client.post(
+                setup.url("/notes", room=other), json={"op_id": "w-x", "data": {"title": "smuggled"}}
+            )
+        )
+        assert (await setup.client.get(setup.url())).status_code == 200
+    state = (await setup.world.service.get("room", other, SYSTEM)).aggregate
+    assert state["notes"] == []
