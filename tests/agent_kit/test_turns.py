@@ -749,20 +749,21 @@ async def test_a_producer_that_ignores_cancellation_loses_its_credential(world, 
         runners, world, agent, heartbeat_limit=timedelta(milliseconds=60), close_deadline=timedelta(milliseconds=20)
     )
     stream = await start(runner, world)
-    await asyncio.wait_for(end.started.wait(), TIMEOUT)
-    assert [r["status"] for r in await world.runs()] == ["running"]
     try:
-        during = await agent.tools.execute(ToolCall(call_id="1", name="add_note", arguments={"title": "during"}))
+        await asyncio.wait_for(end.started.wait(), TIMEOUT)
+        assert [r["status"] for r in await world.runs()] == ["running"]
+        try:
+            during = await agent.tools.execute(ToolCall(call_id="1", name="add_note", arguments={"title": "during"}))
+        finally:
+            end.release.set()
+        assert during.is_error and during.content["error"]["code"] == "credential_refused"
+        assert (await ended(stream)).error_code == STALLED
+        late = await agent.tools.execute(ToolCall(call_id="2", name="add_note", arguments={"title": "late"}))
+        assert late.is_error and late.content["error"]["code"] == "credential_refused"
+        assert (await world.state())["notes"] == []
     finally:
         end.release.set()
-    assert during.is_error and during.content["error"]["code"] == "credential_refused"
-    assert (await ended(stream)).error_code == STALLED
-    try:
-        late = await agent.tools.execute(ToolCall(call_id="2", name="add_note", arguments={"title": "late"}))
-    finally:
         agent.release.set()
-    assert late.is_error and late.content["error"]["code"] == "credential_refused"
-    assert (await world.state())["notes"] == []
 
 
 async def test_authenticate_refuses_a_turn_that_is_over_before_its_end_is_recorded(world, runners):
