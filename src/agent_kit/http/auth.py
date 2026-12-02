@@ -9,6 +9,7 @@ import logging
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -35,6 +36,32 @@ async def _refused(request: Request, exc: Exception) -> JSONResponse:
 
 def install_credential_handler(app: FastAPI) -> None:
     app.add_exception_handler(CredentialRefused, _refused)
+
+
+def install_unparsable_body_handler(app: FastAPI, runner: TurnRunner) -> None:
+    """FastAPI parses a JSON body before it runs the credential dependency, so a body that is not JSON would
+    answer 422 to a caller with no credential. Here that answer is the uniform 401 unless the caller proves a
+    live credential for the route's aggregate; then it is the ordinary 422. Call after `install_error_handlers`."""
+    validation = app.exception_handlers[RequestValidationError]
+
+    async def handler(request: Request, exc: Exception) -> Any:
+        assert isinstance(exc, RequestValidationError)
+        if any(error.get("type") == "json_invalid" for error in exc.errors()):
+            aggregate = _aggregate(request)
+            header = request.headers.get("authorization", "")
+            scheme, _, token = header.partition(" ")
+            try:
+                if aggregate is None:
+                    raise CredentialRefusedError(RefusalReason.wrong_aggregate)
+                await runner.authenticate(token.strip() if scheme.lower() == "bearer" else None, aggregate=aggregate)
+            except CredentialRefusedError as err:
+                logger.warning("turn credential refused: %s", err.reason.value)
+                return await _refused(request, err)
+            except TimeoutError as err:
+                raise DependencyUnavailableError("the credential could not be checked in time") from err
+        return await validation(request, exc)
+
+    app.add_exception_handler(RequestValidationError, handler)
 
 
 def _aggregate(request: Request) -> AggregateRef | None:

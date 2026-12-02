@@ -285,3 +285,30 @@ async def test_an_in_process_call_cannot_reach_an_aggregate_other_than_its_turns
         assert (await setup.client.get(setup.url())).status_code == 200
     state = (await setup.world.service.get("room", other, SYSTEM)).aggregate
     assert state["notes"] == []
+
+
+MALFORMED = b'{"op_id": '
+JSON_TYPE = {"Content-Type": "application/json"}
+
+
+async def test_a_body_that_is_not_json_gets_the_same_refusal_without_a_live_credential(setup):
+    """N2: FastAPI parses the body before the credential dependency runs; the agent app answers a parse failure
+    with the uniform 401 unless the caller proves a live credential."""
+    url = setup.url("/notes")
+    assert_uniform_refusal(await setup.client.post(url, content=MALFORMED, headers=JSON_TYPE))
+    assert_uniform_refusal(await setup.client.post(url, content=MALFORMED, headers={**JSON_TYPE, **bearer("nope")}))
+    token = await ended_run(setup)
+    assert_uniform_refusal(await setup.client.post(url, content=MALFORMED, headers={**JSON_TYPE, **bearer(token)}))
+
+
+async def test_a_body_that_is_not_json_is_a_422_for_the_agent_that_holds_a_live_credential(setup):
+    headers = {**JSON_TYPE, **bearer(setup.held.token())}
+    response = await setup.client.post(setup.url("/notes"), content=MALFORMED, headers=headers)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_failed"
+
+
+@pytest.mark.parametrize("path", ["/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"])
+async def test_the_agent_app_serves_no_documentation_pages(setup, path):
+    """N4: the schema is read in process (`app.openapi()`); nothing is served without a credential."""
+    assert (await setup.client.get(path)).status_code == 404

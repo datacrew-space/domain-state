@@ -10,7 +10,11 @@ from typing import Any
 
 from fastapi import FastAPI
 
-from agent_kit.http.auth import credential_principal_dependency, install_credential_handler
+from agent_kit.http.auth import (
+    credential_principal_dependency,
+    install_credential_handler,
+    install_unparsable_body_handler,
+)
 from agent_kit.http.router import build_agent_router
 from agent_kit.turns import TurnRunner
 from domain_state.definition import Domain
@@ -21,12 +25,17 @@ from domain_state.service import DomainService
 
 
 def create_agent_app(domain: Domain, service: DomainService, runner: TurnRunner, **fastapi_kwargs: Any) -> FastAPI:
-    """The domain's state routes, behind the turn credential (`TurnRunner.authenticate`)."""
+    """The domain's state routes, behind the turn credential (`TurnRunner.authenticate`). Serves no `/docs`, `/redoc`
+    or `/openapi.json` unless the caller passes those URLs."""
     fastapi_kwargs.setdefault("title", f"{domain.name} (agent)")
+    # No documentation pages: nothing is served without a credential. The schema is read in process (`openapi()`).
+    for off in ("docs_url", "redoc_url", "openapi_url", "swagger_ui_oauth2_redirect_url"):
+        fastapi_kwargs.setdefault(off, None)
     app = FastAPI(**fastapi_kwargs)
     app.include_router(build_router(domain, service, credential_principal_dependency(runner)))
     install_error_handlers(app)
     install_credential_handler(app)
+    install_unparsable_body_handler(app, runner)
     domain_openapi(app, domain)
     return app
 
