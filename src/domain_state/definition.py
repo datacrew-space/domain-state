@@ -110,7 +110,7 @@ class ItemHook(Protocol):
 
 
 FORBIDDEN_FIELD_NAMES: dict[str, str] = {
-    "document_uid": "R30c: a pointer at an mdrag Document is named document_id (the Mongo _id), never document_uid.",
+    "document_uid": "R30c: a pointer at a knowledge-base Document is named document_id (the Mongo _id), never document_uid.",
 }
 
 

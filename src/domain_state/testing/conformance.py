@@ -50,7 +50,7 @@ ITEM_PATH = "{aggregate_path}/{aggregate_id}/{collection}/{item_id}"
 class CitationProfile(BaseModel):
     """Input for check 12 (R30b, R6d). `refused_body` creates an item whose quotation is not in its source;
     `pending_body` one citing a source still ingesting. `complete(aggregate_id, item_id)` makes the dependency
-    finish on the host side (mdrag reports the Document ingested) and triggers the completion hook."""
+    finish on the host side (the knowledge base reports the Document ingested) and triggers the completion hook."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
