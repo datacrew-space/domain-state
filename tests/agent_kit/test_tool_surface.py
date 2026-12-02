@@ -13,6 +13,7 @@ from agent_kit.inprocess import current_claims
 from agent_kit.port import AggregateRef, Done, ToolCall, TurnClaims, TurnInput
 from agent_kit.testing import CallTool, FakeAgent
 from agent_kit.tools import AppToolSurface, ToolSurfaceError, derive_tools
+from agent_kit.tools.surface import _matches_template
 from agent_kit.turns import TurnRunner
 from domain_state.types import ActorKind
 from tests.agent_kit.turn_domain import SYSTEM, domain
@@ -304,3 +305,20 @@ async def test_a_bug_in_a_route_is_an_error_result_not_a_crash(rig, monkeypatch)
     result = await rig.surface.execute(await rig.claims(), call("chat_get_room"))
     assert result.is_error
     assert "boom" not in str(result.content)
+
+
+@pytest.mark.parametrize(
+    ("template", "raw_path", "matches"),
+    [
+        ("/rooms/{aggregate_id}/notes/{note_id}", "/rooms/r1/notes/n1", True),
+        ("/rooms/{aggregate_id}/notes/{note_id}", "/rooms/r1/notes/n1/extra", False),  # one segment more
+        ("/rooms/{aggregate_id}/notes/{note_id}", "/rooms/r1/notes", False),  # one segment fewer
+        ("/rooms/{aggregate_id}/notes/{note_id}", "/rooms//notes/n1", False),  # a placeholder is not empty
+        ("/rooms/{aggregate_id}/notes/{note_id}", "/rooms/r1/other/n1", False),  # a literal is not another route's
+        ("/rooms/{aggregate_id}", "/rooms/a/b", False),  # a slash that survived makes two segments
+    ],
+)
+def test_the_built_path_must_have_the_shape_of_the_route(template, raw_path, matches):
+    """F2: the second layer behind `_segment`. Through `_request` its refusals cannot be reached on their own
+    (`quote` encodes what `_segment` lets through), so the shape check is exercised directly."""
+    assert _matches_template(template, raw_path) is matches
