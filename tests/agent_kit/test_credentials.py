@@ -111,3 +111,12 @@ async def test_the_token_and_key_never_reach_the_log(creds, caplog):
         await reason_of(creds, token + "x")
     assert token not in caplog.text and KEY.get_secret_value() not in caplog.text
     assert "bad_signature" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["ak1.abc.\u00e9\u00e9", "ak1.\u00e9.abc", "\u00e9", "ak1.\ud800.x", "ak1..", "ak1.a.b.c", "ak1.!!!.???"],
+)
+async def test_any_malformed_token_is_a_refusal_not_an_error(creds, token):
+    with pytest.raises(CredentialRefusedError):
+        await creds.verify(token)
