@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import timedelta
@@ -1059,8 +1060,12 @@ async def test_a_lock_backend_that_hangs_on_the_holder_query_does_not_accept(wor
     await asyncio.wait_for(got.wait(), TIMEOUT)
     assert (await runner.authenticate(captured["token"], aggregate=room_ref(hung))).run_id
     lock.hang_holder = True
+    # Its own outer limit: if the runner's `store_deadline` regresses, the call hangs and this fails (a bare
+    # `pytest.raises(TimeoutError)` would also pass on the outer limit, so the elapsed time is checked too).
+    began = time.monotonic()
     with pytest.raises(TimeoutError):
-        await runner.authenticate(captured["token"], aggregate=room_ref(hung))
+        await asyncio.wait_for(runner.authenticate(captured["token"], aggregate=room_ref(hung)), timeout=TIMEOUT)
+    assert time.monotonic() - began < TIMEOUT / 2, "the runner's own deadline ended it, not the test's limit"
 
 
 # --- no window while the producer is being stopped (N2) ------------------------------------------------
