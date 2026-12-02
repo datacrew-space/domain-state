@@ -8,7 +8,7 @@ from pydantic import SecretStr
 
 from agent_kit.port import HmacTurnCredentials
 from agent_kit.turns import RenewableInMemoryTurnLock, TurnConfig, TurnRunner
-from domain_state.ports import AllowAllAuthorizer
+from domain_state.ports import AllowAllAuthorizer, Authorizer
 from domain_state.service import DomainService
 from domain_state.stores.memory import InMemoryStore
 from domain_state.stores.sqlite import SqliteStore
@@ -54,10 +54,10 @@ class World:
         return (await self.service.create("room", {"title": title}, ctx())).aggregate_id
 
 
-async def build_world(kind: str, clock: FakeClock) -> World:
+async def build_world(kind: str, clock: FakeClock, authorizer: Authorizer | None = None) -> World:
     store = InMemoryStore() if kind == "memory" else SqliteStore(":memory:")
     lock = RenewableInMemoryTurnLock()
-    service = DomainService(domain, store, AllowAllAuthorizer(), clock=clock, turn_lock=lock)
+    service = DomainService(domain, store, authorizer or AllowAllAuthorizer(), clock=clock, turn_lock=lock)
     credentials = HmacTurnCredentials(KEY, clock, agent_id="agent-kit", agent_role="agent:author")
     room = (await service.create("room", {"title": "Planning"}, ctx())).aggregate_id
     return World(service, lock, clock, credentials, NotesSurface(service), room, store)

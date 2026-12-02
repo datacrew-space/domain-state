@@ -16,6 +16,7 @@ from agent_kit.testing.fake import (
     fake_agent_factory,
     scripted_reply,
 )
+from agent_kit.testing.sse import SseConnection, SseError, SseEvent
 
 __all__ = [
     "CHECKS",
@@ -31,6 +32,9 @@ __all__ = [
     "RecordedTurn",
     "Scenario",
     "Sleep",
+    "SseConnection",
+    "SseError",
+    "SseEvent",
     "Step",
     "ToolScenario",
     "fake_agent_factory",
