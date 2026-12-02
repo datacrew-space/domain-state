@@ -5,15 +5,17 @@ app takes the host's own authentication and also carries the turn routes. Both s
 the same service, so a write is the same write however it arrives.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import FastAPI
 
 from agent_kit.http.auth import credential_principal_dependency, install_credential_handler
+from agent_kit.http.router import build_agent_router
 from agent_kit.turns import TurnRunner
 from domain_state.definition import Domain
 from domain_state.fastapi.errors import install_error_handlers
-from domain_state.fastapi.openapi import domain_openapi
+from domain_state.fastapi.openapi import check_unique, domain_openapi
 from domain_state.fastapi.router import build_router
 from domain_state.service import DomainService
 
@@ -25,5 +27,33 @@ def create_agent_app(domain: Domain, service: DomainService, runner: TurnRunner,
     app.include_router(build_router(domain, service, credential_principal_dependency(runner)))
     install_error_handlers(app)
     install_credential_handler(app)
+    domain_openapi(app, domain)
+    return app
+
+
+def create_user_app(
+    domain: Domain,
+    service: DomainService,
+    runner: TurnRunner,
+    principal_dependency: Callable[..., Any],
+    *,
+    keepalive: float = 15.0,
+    poll_interval: float = 1.0,
+    **fastapi_kwargs: Any,
+) -> FastAPI:
+    """The domain's state routes and the turn routes, behind the host's own authentication.
+
+    `principal_dependency` turns the host's credential into a `Principal`, as for `build_router`. The tool surface
+    is not bound here: a tool call is the agent's, so it runs through `create_agent_app` (contract section 6)."""
+    fastapi_kwargs.setdefault("title", domain.name)
+    app = FastAPI(**fastapi_kwargs)
+    state = build_router(domain, service, principal_dependency)
+    turns = build_agent_router(domain, runner, principal_dependency, keepalive=keepalive, poll_interval=poll_interval)
+    check_unique(
+        route.operation_id for router in (state, turns) for route in router.routes if hasattr(route, "operation_id")
+    )
+    app.include_router(state)
+    app.include_router(turns)
+    install_error_handlers(app)
     domain_openapi(app, domain)
     return app
