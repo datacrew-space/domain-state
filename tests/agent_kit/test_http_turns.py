@@ -239,6 +239,20 @@ async def test_a_person_who_may_not_write_the_aggregate_cannot_start_a_turn(buil
     assert h.agent.calls == []
 
 
+async def test_a_person_who_may_not_see_the_aggregate_gets_404_even_with_a_body_that_is_not_a_turn(build):
+    h = await build(FakeAgent(scripted_reply("ok")))
+    response = await h.client.post(h.path, headers=as_user("stranger"), json={"op_id": "x"})
+    assert response.status_code == 404
+    assert h.agent.calls == []
+    assert await h.world.runs() == []
+
+
+async def test_a_body_that_names_a_base_version_is_accepted_and_the_version_ignored(build):
+    h = await build(FakeAgent(scripted_reply("ok")))
+    response = await h.start("op-v", base_version=0)
+    assert response.status_code == 202
+
+
 async def test_a_turn_on_an_aggregate_that_does_not_exist_is_404(build):
     h = await build(FakeAgent(scripted_reply("ok")))
     response = await h.client.post(
