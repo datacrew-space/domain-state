@@ -7,7 +7,6 @@ a `SecretStr`; it is never logged or put in an error. Other minters (a platform'
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import hmac
 import logging
@@ -35,12 +34,12 @@ class WeakKeyError(ValueError):
     """The signing key is too short to be a key."""
 
 
-def _b64(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+def _b64(data: bytes) -> bytes:
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
 
 
-def _unb64(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+def _unb64(data: bytes) -> bytes:
+    return base64.urlsafe_b64decode(data + b"=" * (-len(data) % 4))
 
 
 class HmacTurnCredentials:
@@ -54,9 +53,8 @@ class HmacTurnCredentials:
         self.agent_id = agent_id
         self.agent_role = agent_role
 
-    def _sign(self, payload: str) -> str:
-        digest = hmac.new(self._key.get_secret_value().encode(), payload.encode("ascii"), hashlib.sha256).digest()
-        return _b64(digest)
+    def _sign(self, payload: bytes) -> bytes:
+        return _b64(hmac.new(self._key.get_secret_value().encode(), payload, hashlib.sha256).digest())
 
     async def mint(self, principal: Principal, aggregate: AggregateRef, run_id: str, ttl: timedelta) -> TurnCredential:
         now = self._clock.now()
@@ -71,7 +69,8 @@ class HmacTurnCredentials:
             expires_at=now + ttl,
         )
         payload = _b64(claims.model_dump_json().encode())
-        token = f"{PREFIX}.{payload}.{self._sign(f'{PREFIX}.{payload}')}"
+        signed = PREFIX.encode() + b"." + payload
+        token = (signed + b"." + self._sign(signed)).decode("ascii")
         return TurnCredential(token=SecretStr(token), claims=claims)
 
     async def verify(self, credential: str | SecretStr | None) -> TurnClaims:
@@ -86,15 +85,19 @@ class HmacTurnCredentials:
             credential = credential.get_secret_value()
         if not credential:
             raise CredentialRefusedError(RefusalReason.missing)
-        parts = credential.split(".")
-        if len(parts) != 3 or parts[0] != PREFIX:
+        try:
+            raw = credential.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate: not a token anyone minted
+            raise CredentialRefusedError(RefusalReason.malformed) from None
+        parts = raw.split(b".")
+        if len(parts) != 3 or parts[0] != PREFIX.encode():
             raise CredentialRefusedError(RefusalReason.malformed)
-        _, payload, signature = parts
-        if not hmac.compare_digest(self._sign(f"{PREFIX}.{payload}"), signature):
+        prefix, payload, signature = parts
+        if not hmac.compare_digest(self._sign(prefix + b"." + payload), signature):
             raise CredentialRefusedError(RefusalReason.bad_signature)
         try:
             claims = TurnClaims.model_validate_json(_unb64(payload))
-        except (binascii.Error, ValueError, ValidationError):
+        except (ValueError, ValidationError):  # binascii.Error and UnicodeError are ValueErrors
             raise CredentialRefusedError(RefusalReason.malformed) from None
         if claims.expires_at <= self._clock.now():
             raise CredentialRefusedError(RefusalReason.expired)
