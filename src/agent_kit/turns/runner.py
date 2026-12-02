@@ -9,10 +9,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Protocol, Self
+from typing import Any, Protocol, Self, TypeVar
 
 from pydantic import SecretStr
 
@@ -49,6 +49,8 @@ from domain_state.types import ActorKind, Principal
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 STALLED = "turn_stalled"
 LOCK_LOST = "turn_lock_lost"
 START_FAILED = "turn_start_failed"
@@ -76,6 +78,12 @@ class TurnConfig:
     sign of life."""
     tool_deadline: timedelta = timedelta(seconds=60)
     close_deadline: timedelta = timedelta(seconds=10)
+    store_deadline: timedelta = timedelta(seconds=10)
+    """Longest any one call to the lock or the store may take (acquire, renew, release, reading the aggregate,
+    writing a run record or the transcript). A call that outlasts it is treated as failed, so a hung backend
+    ends the turn instead of hanging it."""
+    subscriber_queue: int = 1000
+    """Events a `subscribe()` consumer may fall behind by before it is dropped."""
     credential_ttl: timedelta = timedelta(minutes=30)
     runs_collection: str = "runs"
     transcript_collection: str | None = None
@@ -157,15 +165,29 @@ class TurnStream:
 
 
 class Subscription:
-    """Every turn event on one aggregate. Close it (or leave the `async with`) when done."""
+    """Every turn event on one aggregate. Close it (or leave the `async with`) when done.
 
-    def __init__(self, hub: dict[tuple[str, str], set[Subscription]], key: tuple[str, str]) -> None:
+    The queue is bounded. A consumer that falls more than `maxsize` events behind is dropped: its backlog is
+    discarded, `overflowed` is set and its iteration ends, so a stuck reader cannot grow memory. The consumer
+    resynchronises the way a reconnecting client does (the stream route's `since_version` / `full`)."""
+
+    def __init__(
+        self, hub: dict[tuple[str, str], set[Subscription]], key: tuple[str, str], maxsize: int = 1000
+    ) -> None:
         self._hub = hub
         self._key = key
-        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=maxsize)
+        self.overflowed = False
         hub.setdefault(key, set()).add(self)
 
     def _push(self, envelope: TurnEnvelope) -> None:
+        if self._queue.full():
+            self.overflowed = True
+            logger.warning("subscriber to %s %s fell too far behind and was dropped", *self._key)
+            while not self._queue.empty():
+                self._queue.get_nowait()
+            self.close()
+            return
         self._queue.put_nowait(envelope)
 
     def close(self) -> None:
@@ -174,6 +196,8 @@ class Subscription:
             subscribers.discard(self)
             if not subscribers:
                 del self._hub[self._key]
+        if self._queue.full():
+            self._queue.get_nowait()
         self._queue.put_nowait(_STREAM_END)
 
     def __aiter__(self) -> AsyncIterator[TurnEnvelope]:
@@ -182,7 +206,7 @@ class Subscription:
     async def __anext__(self) -> TurnEnvelope:
         item = await self._queue.get()
         if item is _STREAM_END:
-            self._queue.put_nowait(_STREAM_END)
+            self._queue.put_nowait(_STREAM_END)  # one slot was just freed by the get
             raise StopAsyncIteration
         return item
 
@@ -260,7 +284,7 @@ class TurnRunner:
             raise TurnConfigError("the runner is closed")
         if not self.agent.stateful and self.config.transcript_collection is None:
             raise TranscriptNotConfiguredError("a stateless agent needs TurnConfig.transcript_collection")
-        held = await self.service.begin_turn(type_name, aggregate_id, principal)
+        held = await self._within(self.service.begin_turn(type_name, aggregate_id, principal))
         run_id: str | None = None
         started = False
         try:
@@ -274,7 +298,7 @@ class TurnRunner:
             credential = await self.credentials.mint(
                 principal, AggregateRef(type=type_name, id=aggregate_id), run_id, self.config.credential_ttl
             )
-            state = (await self.service.get(type_name, aggregate_id, self.system_principal)).aggregate
+            state = (await self._within(self.service.get(type_name, aggregate_id, self.system_principal))).aggregate
             ref = conversation_ref or self._latest_ref(state)
             transcript = () if self.agent.stateful else self._transcript(state, ref)
             stream = TurnStream(run_id)
@@ -292,7 +316,7 @@ class TurnRunner:
             if not started:
                 if run_id is not None:
                     await self._finish_record(type_name, aggregate_id, run_id, "failed", START_FAILED, None)
-                await self._lock.release(held.key, held.token)
+                await self._release(held)
 
     async def _replayed(self, type_name: str, aggregate_id: str, run_id: str, held: Turn) -> TurnStream:
         """The answer to a repeated `start`: the original run's outcome, read from its record. The lock this
@@ -300,7 +324,7 @@ class TurnRunner:
         try:
             record = (await self._run_records(type_name, aggregate_id))[run_id]
         finally:
-            await self._lock.release(held.key, held.token)
+            await self._release(held)
         logger.info("start replayed for run %s on %s %s; the agent was not run again", run_id, type_name, aggregate_id)
         stream = TurnStream(run_id, replayed=True)
         stream._push(
@@ -314,7 +338,7 @@ class TurnRunner:
         return stream
 
     async def _run_records(self, type_name: str, aggregate_id: str) -> dict[str, dict[str, Any]]:
-        state = (await self.service.get(type_name, aggregate_id, self.system_principal)).aggregate
+        state = (await self._within(self.service.get(type_name, aggregate_id, self.system_principal))).aggregate
         return {item["id"]: item for item in state.get(self.config.runs_collection, [])}
 
     async def reclaim_stalled(self, aggregates: Iterable[tuple[str, str]] = ()) -> list[str]:
@@ -324,7 +348,7 @@ class TurnRunner:
         reclaimed: list[str] = []
         for type_name, aggregate_id in aggregates:
             try:
-                held = await self.service.begin_turn(type_name, aggregate_id, self.system_principal)
+                held = await self._within(self.service.begin_turn(type_name, aggregate_id, self.system_principal))
             except TurnInProgressError:
                 continue
             except NotFoundError:
@@ -333,7 +357,7 @@ class TurnRunner:
             try:
                 reclaimed += await self._stall_leftovers(type_name, aggregate_id)
             finally:
-                await self._lock.release(held.key, held.token)
+                await self._release(held)
         return reclaimed
 
     async def authenticate(self, credential: str | SecretStr | None, *, aggregate: AggregateRef) -> TurnClaims:
@@ -346,7 +370,7 @@ class TurnRunner:
         turn = self._turns.get(claims.run_id)
         if turn is not None and (turn.over or turn.lost):
             raise self._refuse(RefusalReason.run_ended)
-        state = (await self.service.get(aggregate.type, aggregate.id, self.system_principal)).aggregate
+        state = (await self._within(self.service.get(aggregate.type, aggregate.id, self.system_principal))).aggregate
         record = next((i for i in state.get(self.config.runs_collection, []) if i["id"] == claims.run_id), None)
         if record is None:
             raise self._refuse(RefusalReason.wrong_run)
@@ -361,7 +385,7 @@ class TurnRunner:
 
     def subscribe(self, type_name: str, aggregate_id: str) -> Subscription:
         """Every turn event on this aggregate from now on. The caller has already checked read access."""
-        return Subscription(self._hub, (type_name, aggregate_id))
+        return Subscription(self._hub, (type_name, aggregate_id), self.config.subscriber_queue)
 
     async def aclose(self) -> None:
         """Stop the runner as a crash would: running turns are cancelled, their records stay `running` and the
@@ -405,7 +429,8 @@ class TurnRunner:
                 if turn.queue.empty():
                     remaining = turn.last_activity + self._silence_limit(turn) - loop.time()
                     try:
-                        item = await asyncio.wait_for(turn.queue.get(), max(remaining, 0))
+                        async with asyncio.timeout(max(remaining, 0)):  # wait_for can drop an item on 3.11
+                            item = await turn.queue.get()
                     except TimeoutError:
                         if loop.time() < turn.last_activity + self._silence_limit(turn):
                             continue  # tool activity extended the deadline while we waited
@@ -453,7 +478,7 @@ class TurnRunner:
         if not wrote:
             status, error_code, ended_ref, terminal = "failed", TRANSCRIPT_FAILED, None, None
         await self._finish_record(turn.type_name, turn.aggregate_id, turn.run_id, status, error_code, ended_ref)
-        await self._lock.release(turn.held.key, turn.held.token)
+        await self._release(turn.held)
         # Only now may a client that sees the end start the next turn.
         for event in (terminal, relay_error):
             if event is not None:
@@ -513,7 +538,7 @@ class TurnRunner:
                 claims = await self.authenticate(credential.token, aggregate=aggregate)
             except CredentialRefusedError:
                 return refused
-            except DomainError:
+            except (DomainError, TimeoutError):
                 logger.exception("could not check the credential of run %s", turn.run_id)
                 return ToolResult(
                     content={"error": {"code": "tool_unavailable", "message": "the tool is unavailable"}},
@@ -549,33 +574,54 @@ class TurnRunner:
         turn.last_activity = asyncio.get_running_loop().time()
         if turn.lost:
             return
-        if not await self._lock.renew(
-            turn.held.key,
-            turn.held.token,
-            ttl=timedelta(seconds=self._silence_limit(turn)),
-            now=self.service.clock.now(),
-        ):
+        try:
+            renewed = await self._within(
+                self._lock.renew(
+                    turn.held.key,
+                    turn.held.token,
+                    ttl=timedelta(seconds=self._silence_limit(turn)),
+                    now=self.service.clock.now(),
+                )
+            )
+        except TimeoutError:
+            logger.error("renewing the lock of run %s timed out; treating it as lost", turn.run_id)
+            renewed = False
+        if not renewed:
             turn.lost = True
             turn.queue.put_nowait(_LOST)
 
     async def _renew(self, held: Turn) -> None:
-        if not await self._lock.renew(
-            held.key, held.token, ttl=self.config.heartbeat_limit, now=self.service.clock.now()
+        if not await self._within(
+            self._lock.renew(held.key, held.token, ttl=self.config.heartbeat_limit, now=self.service.clock.now())
         ):
             raise TurnInProgressError(f"turn lock {held.key} was lost while starting")
 
     # --- records --------------------------------------------------------------------------------
 
+    async def _within(self, awaitable: Awaitable[_T]) -> _T:
+        """Await a lock or store call with `store_deadline`; raises `TimeoutError` when it hangs."""
+        async with asyncio.timeout(self.config.store_deadline.total_seconds()):
+            return await awaitable
+
+    async def _release(self, held: Turn) -> None:
+        """Release the lock. A backend that fails or hangs is logged, never raised: the lock lapses by itself."""
+        try:
+            await self._within(self._lock.release(held.key, held.token))
+        except TimeoutError:
+            logger.error("releasing lock %s timed out; it lapses by itself", held.key)
+
     def _op(self, op_id: str | None = None) -> OpContext:
         return OpContext(principal=self.system_principal, op_id=op_id or uuid.uuid4().hex)
 
     async def _write_start(self, type_name: str, aggregate_id: str, principal: Principal, op_id: str | None) -> str:
-        result = await self.service.call_verb(
-            type_name,
-            aggregate_id,
-            "start_turn_run",
-            self._op(op_id),
-            args={"agent": self.agent.name, "started_by": principal.actor_id},
+        result = await self._within(
+            self.service.call_verb(
+                type_name,
+                aggregate_id,
+                "start_turn_run",
+                self._op(op_id),
+                args={"agent": self.agent.name, "started_by": principal.actor_id},
+            )
         )
         for changed in result.changed:
             if changed.collection == self.config.runs_collection and changed.item is not None:
@@ -594,15 +640,20 @@ class TurnRunner:
         """End a run record. False when it could not be ended (already ended elsewhere, or the store failed);
         either way the lock is the caller's to release."""
         try:
-            await self.service.call_verb(
-                type_name,
-                aggregate_id,
-                "finish_turn_run",
-                self._op(f"turn-end:{run_id}"),
-                collection=self.config.runs_collection,
-                item_id=run_id,
-                args={"status": status, "error_code": error_code, "conversation_ref": ref},
+            await self._within(
+                self.service.call_verb(
+                    type_name,
+                    aggregate_id,
+                    "finish_turn_run",
+                    self._op(f"turn-end:{run_id}"),
+                    collection=self.config.runs_collection,
+                    item_id=run_id,
+                    args={"status": status, "error_code": error_code, "conversation_ref": ref},
+                )
             )
+        except TimeoutError:
+            logger.error("ending run %s timed out; it stays running until reclaimed", run_id)
+            return False
         except TransitionNotAllowedError:
             logger.info("run %s was already ended elsewhere", run_id)
             return False
@@ -613,7 +664,7 @@ class TurnRunner:
 
     async def _stall_leftovers(self, type_name: str, aggregate_id: str) -> list[str]:
         """Fail every `running` record. Only valid while holding the aggregate's lock: then they are dead turns."""
-        state = (await self.service.get(type_name, aggregate_id, self.system_principal)).aggregate
+        state = (await self._within(self.service.get(type_name, aggregate_id, self.system_principal))).aggregate
         stalled = []
         for item in state.get(self.config.runs_collection, []):
             if item.get("status") == "running" and await self._finish_record(
@@ -645,17 +696,22 @@ class TurnRunner:
         if reply:
             entries.append(TranscriptEntry(role="assistant", text=reply))
         try:
-            await self.service.call_verb(
-                turn.type_name,
-                turn.aggregate_id,
-                "append_transcript",
-                self._op(f"turn-transcript:{turn.run_id}"),
-                args={
-                    "conversation_ref": ref,
-                    "run_id": turn.run_id,
-                    "entries": [entry.model_dump() for entry in entries],
-                },
+            await self._within(
+                self.service.call_verb(
+                    turn.type_name,
+                    turn.aggregate_id,
+                    "append_transcript",
+                    self._op(f"turn-transcript:{turn.run_id}"),
+                    args={
+                        "conversation_ref": ref,
+                        "run_id": turn.run_id,
+                        "entries": [entry.model_dump() for entry in entries],
+                    },
+                )
             )
+        except TimeoutError:
+            logger.error("writing the transcript of run %s timed out", turn.run_id)
+            return False
         except DomainError:
             logger.exception("could not write the transcript of run %s", turn.run_id)
             return False
