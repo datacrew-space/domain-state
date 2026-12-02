@@ -793,3 +793,101 @@ async def test_a_replayed_start_after_a_failed_turn_reports_the_failure(world, r
     result = await ended(await start(make(runners, world, agent), world, op_id="op-2"))
     assert (result.status, result.error_code) == ("failed", "agent_rejected")
     assert agent.calls == []
+
+
+# --- a hung backend ends the turn instead of hanging it (S3) -------------------------------------------
+
+
+class HangingLock(RenewableInMemoryTurnLock):
+    """A lock backend that stops answering renew (or release) once told to."""
+
+    hang_renew = False
+    hang_release = False
+
+    async def renew(self, key, token, *, ttl, now):
+        if self.hang_renew:
+            await asyncio.Event().wait()
+        return await super().renew(key, token, ttl=ttl, now=now)
+
+    async def release(self, key, token):
+        if self.hang_release:
+            await asyncio.Event().wait()
+        await super().release(key, token)
+
+
+def hung_world(world: World) -> tuple[World, HangingLock]:
+    lock = HangingLock()
+    service = DomainService(domain, world.store, AllowAllAuthorizer(), clock=world.clock, turn_lock=lock)
+    credentials = HmacTurnCredentials(KEY, world.clock, agent_id="agent-kit", agent_role="agent:author")
+    return World(service, lock, world.clock, credentials, NotesSurface(service), world.room, world.store), lock
+
+
+async def test_a_lock_whose_renew_never_returns_still_ends_the_turn(world, runners):
+    hung, lock = hung_world(world)
+    agent = GatedAgent([ReplyDelta(text="a")], [ReplyDelta(text="b"), Done(conversation_ref="c")])
+    runner = make(runners, hung, agent, store_deadline=timedelta(milliseconds=50))
+    stream = await start(runner, hung)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    await asyncio.wait_for(anext(stream), TIMEOUT)
+    lock.hang_renew = True
+    agent.gate.set()
+    result = await ended(stream)
+    assert (result.status, result.error_code) == ("failed", LOCK_LOST)
+    [run] = await hung.runs()
+    assert (run["status"], run["error_code"], run["conversation_ref"]) == ("failed", LOCK_LOST, None)
+
+
+async def test_a_hung_release_or_record_write_still_ends_the_turn(world, runners):
+    hung, lock = hung_world(world)
+    lock.hang_release = True
+    real = hung.service.call_verb
+
+    async def call_verb(type_name, aggregate_id, verb, *args, **kwargs):
+        if verb == "finish_turn_run":
+            await asyncio.Event().wait()
+        return await real(type_name, aggregate_id, verb, *args, **kwargs)
+
+    hung.service.call_verb = call_verb
+    runner = make(runners, hung, FakeAgent(scripted_reply("ok")), store_deadline=timedelta(milliseconds=50))
+    events = await drain(await start(runner, hung))
+    assert types_of(events)[-1] == "turn_ended", "the client is told the turn ended even if the backend hangs"
+    assert [r["status"] for r in await hung.runs()] == ["running"], "the record is left for reclaim_stalled"
+
+
+async def test_a_hung_transcript_write_fails_the_turn(world, runners):
+    hung, _ = hung_world(world)
+    real = hung.service.call_verb
+
+    async def call_verb(type_name, aggregate_id, verb, *args, **kwargs):
+        if verb == "append_transcript":
+            await asyncio.Event().wait()
+        return await real(type_name, aggregate_id, verb, *args, **kwargs)
+
+    hung.service.call_verb = call_verb
+    agent = FakeAgent(scripted_reply("ok"), stateful=False)
+    runner = make(runners, hung, agent, transcript_collection="transcript", store_deadline=timedelta(milliseconds=50))
+    result = await ended(await start(runner, hung))
+    assert (result.status, result.error_code) == ("failed", "transcript_write_failed")
+
+
+# --- housekeeping -----------------------------------------------------------------------------------------
+
+
+async def test_a_finished_turn_is_forgotten_by_the_runner(world, runners):
+    runner = make(runners, world, FakeAgent(scripted_reply("ok")))
+    await ended(await start(runner, world))
+    await asyncio.sleep(0)  # the done-callback that prunes runs on the loop's next turn
+    assert runner._turns == {}
+
+
+async def test_a_subscriber_that_falls_too_far_behind_is_dropped(world, runners):
+    runner = make(runners, world, FakeAgent(scripted_reply("one two three four")), subscriber_queue=3)
+    async with runner.subscribe("room", world.room) as slow:
+        await ended(await start(runner, world))
+        backlog = await asyncio.wait_for(_collect(slow), TIMEOUT)
+    assert slow.overflowed and backlog == [], "the backlog is discarded and the iteration ends"
+    assert runner._hub == {}
+
+
+async def _collect(subscription) -> list:
+    return [envelope async for envelope in subscription]
