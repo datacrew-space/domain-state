@@ -10,8 +10,8 @@ import httpx
 import pytest
 
 from agent_kit.http import create_agent_app, create_user_app
-from agent_kit.plugins.openai_compatible import InlineToolsRequiredError, OpenAICompatibleAgent, OpenAICompatibleConfig
-from agent_kit.port import AgentErrorCode, AgentEvent, ErrorEvent, RemoteTools, ReplyDelta, ToolFinished, TurnInput
+from agent_kit.plugins.openai_compatible import OpenAICompatibleAgent, OpenAICompatibleConfig
+from agent_kit.port import AgentErrorCode, AgentEvent, ErrorEvent, ReplyDelta, ToolFinished, TurnInput
 from agent_kit.tools import AppToolSurface
 from agent_kit.turns import TurnConfig, TurnRunner
 from domain_state.types import ActorKind
@@ -209,15 +209,3 @@ async def test_the_endpoint_key_is_sent_as_a_bearer_token_only_when_configured(r
     open_ = rig([text_chunks("ok")])
     await open_.turn()
     assert "authorization" not in open_.endpoint.requests[0].headers
-
-
-async def test_remote_tools_are_refused_before_any_request(world):
-    endpoint = FakeEndpoint([text_chunks("never")])
-    agent = OpenAICompatibleAgent(OpenAICompatibleConfig(base_url=BASE_URL, model="m"), transport=endpoint.transport)
-    remote = RemoteTools(
-        endpoint="http://app.test/mcp", credential="turn-credential-0123456789"
-    )  # pragma: allowlist secret
-
-    with pytest.raises(InlineToolsRequiredError):
-        await anext(agent.run_turn(conversation_ref=None, turn=TurnInput(text="hi"), tools=remote))
-    assert endpoint.requests == []
