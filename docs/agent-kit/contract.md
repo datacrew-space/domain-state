@@ -53,14 +53,14 @@ class Agent(Protocol):
 ```python
 @dataclass(frozen=True) class InlineTools:
     definitions: Sequence[ToolDefinition]      # name, description, parameters (JSON Schema)
-    execute: Callable[[ToolCall], Awaitable[ToolResult]]   # supplied by the turn module; holds the credential
+    execute: Callable[[ToolCall], Awaitable[ToolResult]]   # supplied by the turn module; checks the credential on every call
 
 @dataclass(frozen=True) class RemoteTools:
     endpoint: str                              # the app's MCP URL
     credential: SecretStr                      # the turn's credential, for the harness to present
 ```
 
-`ToolCall`: `call_id`, `name`, `arguments: dict`. `ToolResult`: `content: Any` (JSON-able), `is_error: bool`. In inline mode the model never sees the credential: `execute` closes over it. `execute` never raises for a refused or failed call; it returns `is_error=True` with the envelope's message and hint so the model can recover. The turn module wraps `execute` with a deadline (`tool_deadline`).
+`ToolCall`: `call_id`, `name`, `arguments: dict`. `ToolResult`: `content: Any` (JSON-able), `is_error: bool`. In inline mode the model never sees the credential: `execute` closes over it and runs it through `TurnRunner.authenticate` (section 3) on every call, so it is refused (`is_error`, code `credential_refused`) once the turn has ended or lost its lock. `execute` never raises for a refused or failed call; it returns `is_error=True` with the envelope's message and hint so the model can recover. The turn module wraps `execute` with a deadline (`tool_deadline`).
 
 ### Event union (`AgentEvent`, closed, discriminated on `type`, frozen, `extra="forbid"`)
 
@@ -73,6 +73,8 @@ class Agent(Protocol):
 | `error` | `code: AgentErrorCode`, `message: str` | terminal |
 | `keepalive` | none | heartbeat only |
 
+The union is closed for a given version but may grow: consumers (routes, clients, plugins relaying events) MUST ignore event types they do not know.
+
 `AgentErrorCode` (closed): `agent_unavailable`, `conversation_not_found`, `agent_rejected`, `tool_loop_exceeded`, `agent_failed`. Exceptions: `AgentPortError` base with `AgentUnavailableError`, `ConversationNotFoundError`, `AgentRejectedError`.
 
 ## 3. Per-turn credential (`agent_kit.port`)
@@ -80,14 +82,19 @@ class Agent(Protocol):
 ```python
 class TurnCredentials(Protocol):
     async def mint(self, principal: Principal, aggregate: AggregateRef, run_id: str, ttl: timedelta) -> TurnCredential
-    async def verify(self, credential: str) -> TurnClaims      # raises CredentialRefusedError(reason)
+    async def verify(self, credential: str | SecretStr | None, *, aggregate: AggregateRef,
+                     run_id: str | None = None) -> TurnClaims   # raises CredentialRefusedError(reason)
 ```
+
+`verify` is bound to scope: it checks authenticity, expiry and that the credential is for `aggregate` (and for `run_id` when given), so a caller cannot forget the scope check. It cannot know whether the run is still alive; that is the turn module's check.
+
+**One chokepoint.** `TurnRunner.authenticate(credential, *, aggregate) -> TurnClaims` calls `verify` and then requires liveness: the credential's run record is `running`, and (in the process that owns the turn) the turn has not ended or lost its lock. A completed, failed, stalled or abandoned run's credential is refused at once with `run_ended`, however much of its ttl remains. Everything that accepts a credential goes through it: the inline tool executor, and the HTTP and MCP auth dependency (the aggregate comes from the route). The tool layer never sees a raw credential: `ToolSurface.execute(claims, call)` receives the already-checked `TurnClaims`. A raw credential goes only to a remote harness, inside `RemoteTools`. Limit: if the process that owns a turn dies, the record stays `running` until the lock lapses and `reclaim_stalled` or the next `start` fails it, and until then a harness that outlived the process can still present its credential. That window is the heartbeat limit plus the sweep interval, and never exceeds the credential's ttl.
 
 `TurnCredential`: `token: SecretStr`, `claims: TurnClaims`. `TurnClaims` (frozen): `user_id` (the delegating person's `actor_id`), `agent_id` (the `actor_id` the agent acts as), `role` (agent role, e.g. `agent:author`), `run_id`, `aggregate_type`, `aggregate_id`, `issued_at`, `expires_at`. `claims.principal()` builds the `Principal` the host's auth returns: `actor_kind=agent`, `ai_assisted=True`, `agent_run_id=run_id`, which is how every write is attributed (R21, R22). `claims.require(aggregate_type, aggregate_id)` raises `CredentialRefusedError(wrong_aggregate)`.
 
-Refusal reasons (closed): `missing`, `malformed`, `bad_signature`, `expired`, `wrong_aggregate`, `wrong_run`. The reason is for server logs only; HTTP and MCP answer all of them identically (section 6).
+Refusal reasons (closed): `missing`, `malformed`, `bad_signature`, `expired`, `wrong_aggregate`, `wrong_run` (also: no such run record), `run_ended` (from `authenticate` only). Any malformed input, including non-ASCII text, is `malformed` or `bad_signature`; `verify` never raises anything else for a bad token. Tokens are compared as bytes. The reason is for server logs only; HTTP and MCP answer all of them identically (section 6).
 
-Local default `HmacTurnCredentials(key: SecretStr, clock, agent_id, agent_role)`: token `ak1.<base64url(claims json)>.<base64url(HMAC-SHA256)>`. Key is supplied by the host (at least 32 characters), is held as `SecretStr`, and is never logged. Signature compare is constant time. Single user, single run, single aggregate, short-lived: the turn module mints with `credential_ttl` (default 30 minutes). TODO: long remote turns that outlive the ttl need a refresh; not built.
+Local default `HmacTurnCredentials(key: SecretStr, clock, agent_id, agent_role)`: token `ak1.<base64url(claims json)>.<base64url(HMAC-SHA256)>`. Key is supplied by the host (at least 32 characters), is held as `SecretStr`, and is never logged. Signature compare is constant time, over bytes. Single user, single run, single aggregate, short-lived: the turn module mints with `credential_ttl` (default 30 minutes). TODO: long remote turns that outlive the ttl need a refresh; not built.
 
 Authorizing the user's scope from the claims (an authorizer that reads `user_id`) belongs to the host's auth; the tool layer ships the dependency that does it.
 
@@ -104,11 +111,15 @@ class TurnRunner:
     async def aclose(self) -> None
 ```
 
-`TurnConfig`: `heartbeat_limit` (default 120 s), `tool_deadline` (60 s), `close_deadline` (10 s), `credential_ttl` (30 min), `runs_collection` ("runs"), `transcript_collection` (None).
+`TurnConfig`: `heartbeat_limit` (default 120 s), `tool_deadline` (60 s), `close_deadline` (10 s), `store_deadline` (10 s), `credential_ttl` (30 min), `subscriber_queue` (1000), `runs_collection` ("runs"), `transcript_collection` (None).
+
+`TurnRunner.authenticate(credential, *, aggregate) -> TurnClaims` is described in section 3. A store or lock call that exceeds `store_deadline` inside `authenticate` raises `TimeoutError` (the route answers 503, not 401).
+
+`start` is idempotent on `op_id`: a repeated `start` whose `op_id` already started a run does not run the agent again. It returns a `TurnStream` with `replayed=True`, the original `run_id`, holding only `turn_ended` with the original run's status, error code and conversation ref (read from its record), and it releases the lock it took. A replayed `start` while the original is still running is refused as `TurnInProgressError` like any second start.
 
 Raised by the runner: `TurnConfigError` (wiring: non-renewable lock, non-system principal, remote agent with no endpoint, closed runner), `TranscriptNotConfiguredError`, `TurnAbandonedError` (from `TurnStream.wait()` when `aclose()` ended the turn), and the service's `TurnInProgressError` / `NotFoundError` from `start`.
 
-`ToolSurface` (implemented by the tool layer): `endpoint: str | None`, `definitions(role) -> Sequence[ToolDefinition]`, `async execute(credential: SecretStr, call: ToolCall) -> ToolResult`.
+`ToolSurface` (implemented by the tool layer): `endpoint: str | None`, `definitions(role) -> Sequence[ToolDefinition]`, `async execute(claims: TurnClaims, call: ToolCall) -> ToolResult`. `claims` come from `TurnRunner.authenticate`; the surface verifies nothing and runs the call as `claims.principal()`.
 
 ### State machine
 
@@ -131,16 +142,17 @@ Rules:
 
 1. `start` takes the turn lock (`service.begin_turn`, which checks the caller may write) and then writes the run record in one commit (`start_turn_run`, a verb that creates the record and starts it). A held lock raises the existing `TurnInProgressError` (409 `turn_in_progress`) and writes nothing. Lock and record are released and failed together if anything after the lock fails.
 2. Any `running` record found while holding a freshly taken lock belongs to a dead turn (the lock lapsed) and is marked `turn_stalled` first.
-3. The lock is renewed to `now + heartbeat_limit` on start, on every agent event (keepalive included) and on entry to and exit from a tool call. The lock lapsing is therefore the persisted heartbeat; no per-event database write exists. The service's turn lock MUST be a `RenewableTurnLock` (`acquire`, `release` and `renew(key, token, ttl, now) -> bool`; `RenewableInMemoryTurnLock` is the reference); the runner refuses any other at construction, because `domain_state.ports.TurnLock` has no renew.
-4. Every await on the agent carries a deadline: the wait for the next event (`heartbeat_limit`; while an inline tool call is running, the longer of that and `tool_deadline`, with the lock renewed to match), each tool call (`tool_deadline`; a timeout becomes an `is_error` result with code `tool_timeout`, and the turn continues), and closing the agent stream (`close_deadline`). There is no whole-turn clock. A remote harness's tool activity is not visible to the runner; its `tool_started`/`tool_finished` events are the heartbeat.
+3. The lock is renewed to `now + heartbeat_limit` on start, on every agent event (keepalive included) and on entry to and exit from a tool call. `renew` MUST check the lock token and move the expiry atomically (compare-and-set in one backend operation, as `SET ... XX` with a token check or a conditional `UPDATE`), never read then write. The lock lapsing is therefore the persisted heartbeat; no per-event database write exists. The service's turn lock MUST be a `RenewableTurnLock` (`acquire`, `release` and `renew(key, token, ttl, now) -> bool`; `RenewableInMemoryTurnLock` is the reference); the runner refuses any other at construction, because `domain_state.ports.TurnLock` has no renew.
+4. Every await on the agent carries a deadline: the wait for the next event (`heartbeat_limit`; while an inline tool call is running, the longer of that and `tool_deadline`, with the lock renewed to match), each tool call (`tool_deadline`; a timeout becomes an `is_error` result with code `tool_timeout`, and the turn continues), and closing the agent stream (`close_deadline`). Every call the runner makes to the lock or the store (acquire, renew, release, reading the aggregate, writing the run record or the transcript) also has a deadline, `store_deadline`. A renew that times out counts as a lost lock; a release, record write or transcript write that times out is logged and the turn still ends (a record left `running` is failed by `reclaim_stalled`; a failed transcript write ends the turn `transcript_write_failed`). A hung backend therefore cannot prevent `turn_ended`. There is no whole-turn clock. A remote harness's tool activity is not visible to the runner; its `tool_started`/`tool_finished` events are the heartbeat.
 5. The turn runs in a background task owned by the runner, so a disconnected client does not end it. On the terminal event the runner finishes the run record (`finish_turn_run`, sets `conversation_ref`), releases the lock, and only then relays the terminal agent event and `turn_ended`, so a client that sees them can start the next turn.
 6. `reclaim_stalled(aggregates)` tries the lock of each named aggregate with the system principal; if it gets it, the holder is dead, so it marks any `running` record stalled and releases. Hosts pass the aggregates to sweep (their own list); there is no global index of active turns in the state core. The system principal MUST be able to read and write every aggregate.
 7. `aclose()` cancels running turns without finishing them (as a crash would). Records stay `running` and are reclaimed after the lock lapses.
+7a. A turn that lost its lock forwards nothing of the agent's ending: no `done` or `error` event, no conversation ref on the failed record, no transcript. Its credential is dead from that moment.
 8. A finish that finds the record already terminal (reclaimed from elsewhere) is logged and ignored.
 9. Endings the runner decides (`turn_stalled`, `turn_lock_lost`, `turn_start_failed`, `transcript_write_failed`) are signalled by `turn_ended` alone; there is no `error` event, because `AgentErrorCode` is the agent's closed set. An agent failure (an `error` event, a raised `AgentPortError`, a crash, a stream with no terminal event) reaches the client as an `error` event with an `AgentErrorCode` and then `turn_ended`.
 10. A restart never resumes a turn; and the run id is the id of the run record, minted by the `start_turn_run` commit.
 
-`TurnStream`: `run_id`, async iterable of `TurnEvent`, `await wait() -> TurnEnded`. `TurnEvent` is the closed union `turn_started(run_id, conversation_ref)` | the six agent events | `turn_ended(run_id, status "completed"|"failed", error_code, conversation_ref)`. `subscribe()` yields `TurnEnvelope(run_id, event)` for every turn on the aggregate; the caller (route) has already checked read access.
+`TurnStream`: `run_id`, async iterable of `TurnEvent`, `await wait() -> TurnEnded`. `TurnEvent` is the closed union `turn_started(run_id, conversation_ref)` | the six agent events | `turn_ended(run_id, status "completed"|"failed", error_code, conversation_ref)`. `subscribe()` yields `TurnEnvelope(run_id, event)` for every turn on the aggregate; the caller (route) has already checked read access. Each subscription has a bounded queue (`subscriber_queue`): a consumer that falls further behind than that is dropped, its backlog discarded, `Subscription.overflowed` set and its iteration ended; the stream route then resynchronises it the way it does a reconnecting client (`since_version` or `full`). Finished turns are forgotten by the runner when they end.
 
 Run-record verbs registered by `register_turn_runs(at, collection="runs")`: `start_turn_run`, `finish_turn_run`, all commutative, plus a guard `turn_runs_are_system_written` refusing any change to the collection from a non-system principal (so an agent cannot edit or finish its own run).
 
@@ -157,7 +169,7 @@ Mounted by `build_agent_router(domain, runner, ...)`, consistent with `domain_st
 | `{d}_start_turn_{type}` | `POST /{path}/{id}/turns` | 202 |
 | `{d}_stream_turns_{type}` | `GET /{path}/{id}/turns/events` | SSE, read access |
 
-**Start.** Request `{ "text": str|null, "actions": [{"name", "payload"}], "conversation_ref": str|null, "op_id": str }` (`op_id` also accepted as `Idempotency-Key`; unknown keys 422; neither text nor actions 422 `validation_failed`). Response 202 `{ "run_id", "aggregate_id", "conversation_ref", "started_at" }`. Refusals use the existing envelope: 404 `not_found` (cannot write), 409 `turn_in_progress`, 503 `dependency_unavailable`. A retry with the same `op_id` while the run exists returns the original 202 (the route resolves it from the run record; `start` only passes `op_id` to its start commit). The response never contains a credential.
+**Start.** Request `{ "text": str|null, "actions": [{"name", "payload"}], "conversation_ref": str|null, "op_id": str }` (`op_id` also accepted as `Idempotency-Key`; unknown keys 422; neither text nor actions 422 `validation_failed`). Response 202 `{ "run_id", "aggregate_id", "conversation_ref", "started_at" }`. Refusals use the existing envelope: 404 `not_found` (cannot write), 409 `turn_in_progress`, 503 `dependency_unavailable`. A retry with the same `op_id` while the run exists returns the original 202 and does not run the agent again (`TurnRunner.start` returns a stream with `replayed=True`, section 4). The response never contains a credential.
 
 **Stream.** `text/event-stream`. Each frame is `event: <name>`, `id: <n>`, `data: <json>`. One stream per aggregate carries the agent's reply events and the change frames the state layer already produces. `?since_version=N` (or `Last-Event-ID` on a frame id) replays frames after N first via the same code as `changes`; when only a full view is possible it sends `full`.
 
@@ -176,7 +188,7 @@ Mounted by `build_agent_router(domain, runner, ...)`, consistent with `domain_st
 
 There is no terminal event for the stream itself. Order within one run: `turn_started`, then agent events, then `done` or `error`, then `turn_ended`. Frames interleave with agent events in commit order per aggregate.
 
-**Credential on the HTTP API and the MCP endpoint.** `Authorization: Bearer <turn credential>`, verified by the one auth dependency both use. A missing, malformed, badly signed, expired, other-user, other-aggregate or other-run credential gets the same answer: 401, body `{"error": {"code": "credential_refused", "message": "credential refused", "retryable": false}}`, no reason, no hint. The reason goes to the server log (never the token). This is a deliberate exception to R23's 404, so a probing agent learns nothing about which part failed.
+**Credential on the HTTP API and the MCP endpoint.** `Authorization: Bearer <turn credential>`, checked by the one auth dependency both use, which calls `TurnRunner.authenticate` (signature, expiry, this aggregate, and the run still running). A missing, malformed, badly signed, expired, other-user, other-aggregate or other-run credential gets the same answer: 401, body `{"error": {"code": "credential_refused", "message": "credential refused", "retryable": false}}`, no reason, no hint. The reason goes to the server log (never the token). This is a deliberate exception to R23's 404, so a probing agent learns nothing about which part failed (see the addendum below).
 
 ## 7. Plugin contract suite (`agent_kit.testing`)
 
@@ -186,3 +198,11 @@ There is no terminal event for the stream itself. Order within one run: `turn_st
 
 - Letta, Claude Code and Hermes plugin specifics, MCP serialisation, the template layout and the instantiate command: later layers.
 - Credential refresh for turns longer than `credential_ttl`; a persistent index of active turns for fleet-wide `reclaim_stalled`; user-initiated cancel. Each is deferred, not forbidden.
+
+## Addendum (2026-12-02)
+
+Departures from `docs/spec.md` made while building the baseline, recorded here and not in the spec:
+
+- **Uniform 401 for a refused credential (departure 5).** R23 answers an unauthorised caller with 404 so existence is not leaked. A turn credential is presented by an agent that already holds one, and the same refusal body for every reason (missing through `run_ended`) is the stronger choice: a probe learns nothing about which part failed, including whether the run exists or has ended. R23 still applies to user principals.
+- **Replayed `start` returns the original run (B2).** Idempotency of `start` means the effect, the agent turn, happens once; the replay reports the recorded outcome.
+- **Verification is bound to scope and run liveness (B1, S5).** Section 3: `verify(credential, *, aggregate, run_id=None)` plus `TurnRunner.authenticate`; the tool layer receives checked claims.
