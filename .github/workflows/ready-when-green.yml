@@ -1,0 +1,42 @@
+name: Ready when green
+
+# Marks a draft labelled `ready-for-review` ready once `ci-ok` is green, so the review loop picks it up.
+# OFF unless the repository variable READY_WHEN_GREEN_ENABLED is `true`. Pin `uses:` and `tooling-ref` to
+# the same commit SHA. Both triggers run THIS file from the default branch, so a pull request cannot edit
+# it. Never add a checkout of the pull request here.
+#
+# With Infisical, folder /github must hold READY_APP_ID and READY_APP_PRIVATE_KEY.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  pull_request_target:
+    types: [labeled, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ready-when-green
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    if: >-
+      ${{ vars.READY_WHEN_GREEN_ENABLED == 'true' &&
+      (github.event_name != 'pull_request_target' || github.event.action == 'ready_for_review' || github.event.label.name == 'ready-for-review') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) }}
+    uses: datacrew-space/ci-workflows/.github/workflows/ready-when-green.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    permissions:
+      contents: read
+    with:
+      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      ci-check: ci-ok
+      runs-on: '"ubuntu-24.04"'
+      secret-source: infisical
+      infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
+      infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+    secrets:
+      INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+      INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}

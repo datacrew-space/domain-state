@@ -50,6 +50,8 @@ jobs:
       tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
       infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
       infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+      # Other bots that open pull requests or mark them ready. Never `*`.
+      allowed-bots: ci-implementer,ci-review-orchestrator
       # The `runner` job's answer, so the review runs where CI runs.
       runs-on: ${{ needs.runner.outputs.runs-on }}
       # responder-bot-login: my-responder   # only if your responder App is not ci-review-responder
