@@ -11,6 +11,7 @@
 
 ### Changed
 
+- `MongoStore`: one deadline now covers a whole transaction call, retries included (`timeout_ms`, was only per command: a commit with a dead connection took 69 s with 2.5 s configured). A commit that reaches the deadline after it was sent is `MongoCommitUnknownError`, never a connection failure. Named errors carry no driver error as `__cause__` or `__context__`. `setup()` that runs out of time building an index raises the new `MongoSetupTimeoutError` instead of `MongoConnectionError`. CI runs the Mongo cases on pymongo 4.13.0, the floor.
 - Starting a turn checks access before it validates the body, so a caller who may not see the aggregate gets 404 for any body
   (it was 422 for a malformed one). `StartTurnRequest` accepts and ignores an optional `base_version`.
 

@@ -5,9 +5,10 @@ on the aggregate version, the frame inserts and the outbox inserts land together
 needs a replica set or a sharded cluster, so `open()` refuses a standalone server with
 `MongoTransactionsUnsupportedError`. `with_transaction` retries the callback only for errors MongoDB labels
 `TransientTransactionError` (and a commit labelled `UnknownTransactionCommitResult`); nothing else is retried here
-beyond pymongo's own retryable reads and writes. Every call carries a deadline (`MongoSettings.timeout_ms`, the
-client's `timeoutMS`). Writes are majority and reads are primary whatever the URI says, and the pool is bounded by
-`MongoSettings.max_pool_size` (default 10: the server is shared).
+beyond pymongo's own retryable reads and writes. Every call carries a deadline (`MongoSettings.timeout_ms`: the
+client's `timeoutMS` for each command, and `pymongo.timeout` over a whole transaction, retries included). Writes are
+majority and reads are primary whatever the URI says, and the pool is bounded by `MongoSettings.max_pool_size`
+(default 10: the server is shared).
 
 A driver error from any public method is re-raised as a named `MongoStoreError` with only the exception's type name
 and the server's error code (`MongoConnectionError`, `MongoAuthorizationError`, `MongoOperationError`; a commit that
@@ -40,6 +41,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pymongo import ASCENDING, AsyncMongoClient, IndexModel, ReadPreference
+from pymongo import timeout as call_deadline
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import (
@@ -69,6 +71,10 @@ _INDEX_CONFLICT_CODES = frozenset({85, 86})  # IndexOptionsConflict, IndexKeySpe
 _DUPLICATE_KEY = 11000
 _BSON_OBJECT_TOO_LARGE = 10334
 _UNKNOWN_COMMIT = "UnknownTransactionCommitResult"
+_SETUP_TIMEOUT = (
+    "setup() ran out of time, most likely building an index on a large collection; the server may still be "
+    "building it: run setup() again, with a larger timeout_ms if it keeps running out of time"
+)
 
 # `claim_outbox` reads at most `max(limit * _CLAIM_SCAN_FACTOR, _CLAIM_SCAN_MIN)` of the oldest entries to find
 # `limit` ready ones, so one claim costs the same however long the backlog is.
@@ -119,7 +125,10 @@ class MongoConnectionError(MongoStoreError):
 
 
 class MongoSetupTimeoutError(MongoStoreError):
-    """`setup()` ran out of time."""
+    """`setup()` ran out of time after the server had answered, most likely building an index on a large
+    collection (`outbox_order` on a big outbox). It is not a connection failure. The build may still be running
+    in the server: run `setup()` again (it is repeatable), with a larger `MongoSettings.timeout_ms` if it keeps
+    running out of time."""
 
 
 class MongoTransactionsUnsupportedError(MongoStoreError):
@@ -263,7 +272,7 @@ def _is_duplicate_key(exc: PyMongoError) -> bool:
 
 def _mapped[**P, R](method: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
     """Re-raise a driver error from a public method as the named `MongoStoreError` it stands for (`_translate`),
-    with no cause attached, so host and port never reach the caller. Cancellation is not a driver error and
+    with neither cause nor context, so host and port never reach the caller. Cancellation is not a driver error and
     passes through untouched."""
 
     @functools.wraps(method)
@@ -273,7 +282,10 @@ def _mapped[**P, R](method: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[
         except PyMongoError as exc:
             if _is_duplicate_key(exc):
                 raise
-            raise _translate(exc) from None
+            named = _translate(exc)
+        # Raised here, outside the `except`, so the driver error is neither the cause nor the context: `raise ...
+        # from None` alone would leave it in `__context__`, with its host and port.
+        raise named
 
     return wrapper
 
@@ -291,15 +303,18 @@ async def ensure_indexes(db: Any) -> None:
                 if exc.code != _NAMESPACE_EXISTS:  # another process created it first
                     raise
         for model in models:
+            conflict = False
             try:
                 await db[name].create_indexes([model])
             except OperationFailure as exc:
                 if exc.code not in _INDEX_CONFLICT_CODES:
                     raise
+                conflict = True
+            if conflict:
                 raise MongoIndexConflictError(
                     f"index {model.document['name']!r} on {name!r} exists with a different definition: drop it "
                     "and run MongoStore.setup() again"
-                ) from None
+                )
 
 
 class _CreateRace(Exception):
@@ -341,13 +356,17 @@ class MongoStore:
         """Create collections and indexes. Explicit and repeatable; run it from a deploy step or a test fixture,
         then `open()` accepts the database."""
         client = self._new_client("domain-state-setup")
+        failure: MongoStoreError | None = None
         try:
             await self._hello(client)
-            await ensure_indexes(client[self._settings.database])
-        except PyMongoError as exc:
-            raise _translate(exc) from None
+            try:
+                await ensure_indexes(client[self._settings.database])
+            except PyMongoError as exc:
+                failure = MongoSetupTimeoutError(_SETUP_TIMEOUT) if exc.timeout else _translate(exc)
         finally:
             await client.close()
+        if failure is not None:
+            raise failure
 
     async def close(self) -> None:
         if self._client is not None:
@@ -370,14 +389,16 @@ class MongoStore:
                 appname=appname,
             )
         except (ConfigurationError, ValueError):
-            raise MongoConfigurationError("the MongoDB connection string or an option is malformed") from None
+            pass
+        raise MongoConfigurationError("the MongoDB connection string or an option is malformed")
 
     @staticmethod
     async def _hello(client: AsyncMongoClient) -> dict[str, Any]:
         try:
             return await client.admin.command("hello")
         except PyMongoError as exc:
-            raise _translate(exc) from None
+            named = _translate(exc)
+        raise named
 
     async def _check(self, client: AsyncMongoClient) -> None:
         hello = await self._hello(client)
@@ -407,8 +428,10 @@ class MongoStore:
                             f"index {index!r} on {name!r} is not as required (same keys in the same order, "
                             "unique where the store needs it): drop it and run MongoStore.setup()"
                         )
+            return
         except PyMongoError as exc:
-            raise _translate(exc) from None
+            named = _translate(exc)
+        raise named
 
     # --- Store port -------------------------------------------------------------------------------
 
@@ -437,15 +460,20 @@ class MongoStore:
                 self._in_hook = False
         try:
             await self._transaction(lambda session: self._commit(session, commit))
+            return
         except DocumentTooLarge:
-            raise _too_large() from None
+            too_large = True
         except _CreateRace:
-            doc = await (await self._col(AGGREGATES)).find_one({"_id": commit.aggregate_id})
-            current_version = None if doc is None else doc["version"]
-            raise VersionConflictError(
-                f"aggregate {commit.aggregate_id} is at version {current_version}, expected none",
-                current_version=current_version,
-            ) from None
+            too_large = False
+        # Outside the `except`, so the driver error (or `_CreateRace`) is not left in `__context__`.
+        if too_large:
+            raise _too_large()
+        doc = await (await self._col(AGGREGATES)).find_one({"_id": commit.aggregate_id})
+        current_version = None if doc is None else doc["version"]
+        raise VersionConflictError(
+            f"aggregate {commit.aggregate_id} is at version {current_version}, expected none",
+            current_version=current_version,
+        )
 
     @_mapped
     async def get_op_record(self, key: str, op_id: str, now: datetime) -> OpRecord | None:
@@ -586,12 +614,17 @@ class MongoStore:
         `body` must keep no state of its own between runs."""
         client = await self.open()
         async with client.start_session() as session:
-            return await session.with_transaction(
-                body,
-                read_concern=ReadConcern("snapshot"),
-                write_concern=WriteConcern("majority"),
-                read_preference=ReadPreference.PRIMARY,
-            )
+            # `timeoutMS` bounds each driver command, but `with_transaction` re-runs the body (and re-tries the
+            # commit) for up to 120 s whatever it is. The deadline over the whole call ends those retries: one
+            # commit took 69 s with `timeout_ms` of 2.5 s. A commit that was sent when the deadline passed ends as
+            # an error labelled `UnknownTransactionCommitResult` (`MongoCommitUnknownError`), never as a failure.
+            with call_deadline(self._settings.timeout_ms / 1000):
+                return await session.with_transaction(
+                    body,
+                    read_concern=ReadConcern("snapshot"),
+                    write_concern=WriteConcern("majority"),
+                    read_preference=ReadPreference.PRIMARY,
+                )
 
     @staticmethod
     def _decode(docs: list[dict[str, Any]]) -> list[Frame]:
@@ -653,8 +686,10 @@ class MongoStore:
         if held is None:
             try:
                 await col.insert_one(doc, session=session)
+                return
             except DuplicateKeyError:
-                raise taken from None
+                pass
+            raise taken
         elif r.created_at is not None and held["expires_at"] <= _ts(r.created_at):
             await col.replace_one({"_id": held["_id"]}, doc, session=session)
         else:
@@ -672,9 +707,10 @@ class MongoStore:
             if await col.find_one({"_id": c.aggregate_id}, session=session) is None:
                 try:
                     await col.insert_one({"_id": c.aggregate_id, **doc}, session=session)
+                    return
                 except DuplicateKeyError:
-                    raise _CreateRace from None
-                return
+                    pass
+                raise _CreateRace
         else:
             result = await col.replace_one(
                 {"_id": c.aggregate_id, "version": int(c.expected_version)}, doc, session=session
