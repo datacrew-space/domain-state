@@ -6,6 +6,7 @@ new state, its frames and the idempotency record atomically, or raises `VersionC
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
@@ -80,6 +81,11 @@ class Commit(BaseModel):
     frames: list[Frame]
     op_record: OpRecord | None
     outbox: list[OutboxEntry] = Field(default_factory=list)
+    owner_id: str | None = None
+    """Who owns the aggregate, on the commit that creates it (`expected_version` None); ignored afterwards. A
+    `ListingStore` records it; other stores may ignore it."""
+    at: datetime | None = None
+    """When this commit was made: a `ListingStore`'s `updated_at` (and `created_at` on a create)."""
 
 
 @runtime_checkable
@@ -103,6 +109,62 @@ class Store(Protocol):
 
     async def history(self, aggregate_id: str, item_id: str | None = None) -> list[Frame]:
         """Whatever frames are retained, optionally for one item, in (version, seq) order."""
+        ...
+
+
+class ListedAggregate(BaseModel):
+    """One row a `ListingStore` returns: the stored aggregate plus when it was created and last written. `state` is
+    for the service to build a summary from; it never reaches a caller."""
+
+    id: str
+    type: str
+    scope_id: str | None
+    version: int
+    state: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+
+
+class ListPosition(BaseModel):
+    """Where a page ended: the `(updated_at, id)` of its last row. The next page starts strictly after it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    updated_at: datetime
+    id: str
+
+
+class ListingBackfill(BaseModel):
+    """What `ListingStore.backfill_listing` did: how many rows it gave an owner, how many it could not place (no
+    creation frame left, or created by something other than a person) and the first few of those ids. A row it
+    could not place is marked, so a later run does not look at it again and does not count it again."""
+
+    updated: int
+    skipped: int = 0
+    skipped_sample: list[str] = Field(default_factory=list)
+
+
+@runtime_checkable
+class ListingStore(Protocol):
+    """Optional port for a `Store` that can list a person's own aggregates. Kept separate from `Store` so a plugin
+    written before listing existed still satisfies `Store`; listing it fails with `ListingNotSupportedError`.
+
+    The owner is `Commit.owner_id` as written by the commit that created the aggregate: a store sets it once and a
+    later commit never changes it (nor `created_at`); `Commit.at` becomes `updated_at` on every commit. A row with
+    no owner is never listed."""
+
+    async def list_owned(
+        self, owner_id: str, types: Sequence[str], *, limit: int, after: ListPosition | None = None
+    ) -> list[ListedAggregate]:
+        """At most `limit` aggregates of `types` owned by `owner_id`, by `updated_at` then `id` descending, strictly
+        after `after` when given. It filters by owner in the query itself, so no cursor can widen it."""
+        ...
+
+    async def backfill_listing(self) -> ListingBackfill:
+        """For aggregates written before listing existed (no owner): set owner, `created_at` and, if unset,
+        `updated_at` from the aggregate's creation frame, when a person created it. Repeatable and safe to run
+        beside live writes: it works in batches and holds no store-wide lock across them. Rows that already have an
+        owner are left alone, and rows that cannot be placed are marked so that a rerun skips them."""
         ...
 
 

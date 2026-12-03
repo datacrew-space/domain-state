@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import asyncpg
 import pytest
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
@@ -18,7 +19,7 @@ from domain_state.stores.postgres import PostgresStore
 from examples import estimate_domain
 from tests.conftest import OWNER, FakeClock, ctx
 from tests.postgres_support import DSN, fresh_schema, needs_postgres, postgres_store
-from tests.test_store_contract import NOW, _commit, _create_with_record, _entry, _frame
+from tests.test_store_contract import NOW, _commit, _create_with_record, _entry, _frame, _listed_commit
 
 pytestmark = [needs_postgres, pytest.mark.postgres]
 
@@ -133,3 +134,29 @@ async def test_estimate_example_runs_end_to_end_on_postgres():
         read = await service.get("estimate", aid, OWNER)
         assert read.aggregate["total"] == 34.0
         assert read.version == 3
+
+
+async def test_a_schema_made_before_listing_opens_keeps_its_rows_and_gains_the_columns_and_index():
+    schema = fresh_schema()
+    conn = await asyncpg.connect(DSN)
+    try:
+        await conn.execute(f'CREATE SCHEMA "{schema}"')
+        await conn.execute(
+            f'CREATE TABLE "{schema}".aggregates (id TEXT PRIMARY KEY, type TEXT NOT NULL, scope_id TEXT, '
+            "version BIGINT NOT NULL, state JSONB NOT NULL)"
+        )
+        await conn.execute(
+            f"INSERT INTO \"{schema}\".aggregates VALUES ('old', 'thing', NULL, 1, '{{\"id\": \"old\"}}')"
+        )
+    finally:
+        await conn.close()
+    async with postgres_store(schema) as store:
+        assert (await store.load("old")).state == {"id": "old"}
+        await store.commit(_listed_commit("fresh", "u1", 1))
+        assert [r.id for r in await store.list_owned("u1", ["thing"], limit=10)] == ["fresh"]
+        assert (await store.backfill_listing()).skipped_sample == ["old"]
+        pool = await store.open()
+        indexes = {
+            r["indexname"] for r in await pool.fetch("SELECT indexname FROM pg_indexes WHERE schemaname = $1", schema)
+        }
+        assert "aggregates_by_owner" in indexes

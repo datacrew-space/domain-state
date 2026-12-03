@@ -35,12 +35,12 @@ import asyncio
 import functools
 import json
 import os
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
-from pymongo import ASCENDING, AsyncMongoClient, IndexModel, ReadPreference
+from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, IndexModel, ReadPreference
 from pymongo import timeout as call_deadline
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.collection import AsyncCollection
@@ -58,7 +58,16 @@ from pymongo.write_concern import WriteConcern
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import FRAME_LIST, Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import (
+    Commit,
+    ListedAggregate,
+    ListingBackfill,
+    ListPosition,
+    OpRecord,
+    OutboxEntry,
+    StoredAggregate,
+)
+from domain_state.stores._listing import run_backfill
 
 _T = TypeVar("_T")
 
@@ -103,6 +112,18 @@ _INDEXES: dict[str, list[IndexModel]] = {
     OUTBOX: [IndexModel([("created_at", ASCENDING), ("_id", ASCENDING)], name="outbox_order")],
 }
 OUTBOX_ORDER = "outbox_order"
+
+# The listing index is created by `setup()` but not part of `_REQUIRED_INDEXES`: a database set up by an earlier
+# release still opens and works, and only listing asks for the index (`_check_listing_index`).
+LISTING_INDEX = "aggregates_by_owner"
+_LISTING_INDEXES: dict[str, list[IndexModel]] = {
+    AGGREGATES: [
+        IndexModel(
+            [("owner_id", ASCENDING), ("updated_at", DESCENDING), ("_id", DESCENDING)],
+            name=LISTING_INDEX,
+        )
+    ]
+}
 
 
 def _definition(index: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], bool]:
@@ -304,7 +325,7 @@ async def ensure_indexes(db: Any) -> None:
             except OperationFailure as exc:
                 if exc.code != _NAMESPACE_EXISTS:  # another process created it first
                     raise
-        for model in models:
+        for model in [*models, *_LISTING_INDEXES.get(name, [])]:
             conflict = False
             try:
                 await db[name].create_indexes([model])
@@ -331,6 +352,7 @@ class MongoStore:
     def __init__(self, settings: MongoSettings) -> None:
         self._settings = settings
         self._client: AsyncMongoClient | None = None
+        self._listing_ready = False
         self._opening = asyncio.Lock()
         self._before_commit: list[Callable[[], Awaitable[object]]] = []
         self._in_hook = False
@@ -478,6 +500,77 @@ class MongoStore:
         )
 
     @_mapped
+    async def list_owned(
+        self, owner_id: str, types: Sequence[str], *, limit: int, after: ListPosition | None = None
+    ) -> list[ListedAggregate]:
+        owner = _text("owner_id", owner_id)
+        kinds = [_text("type", t) for t in types]
+        if not kinds:
+            return []
+        await self._check_listing_index()
+        query: dict[str, Any] = {
+            "owner_id": owner,
+            "type": {"$in": kinds},
+            "created_at": {"$ne": None},
+            "updated_at": {"$ne": None},
+        }
+        if after is not None:
+            stamp = _ts(after.updated_at)
+            query["$or"] = [
+                {"updated_at": {"$lt": stamp}},
+                {"updated_at": stamp, "_id": {"$lt": _text("id", after.id)}},
+            ]
+        cursor = (await self._col(AGGREGATES)).find(query).sort([("updated_at", -1), ("_id", -1)]).limit(limit)
+        return [
+            ListedAggregate(
+                id=doc["_id"],
+                type=doc["type"],
+                scope_id=doc["scope_id"],
+                version=doc["version"],
+                state=json.loads(doc["state"]),
+                created_at=datetime.fromisoformat(doc["created_at"]),
+                updated_at=datetime.fromisoformat(doc["updated_at"]),
+            )
+            async for doc in cursor
+        ]
+
+    @_mapped
+    async def backfill_listing(self) -> ListingBackfill:
+        await self._check_listing_index()
+        return await run_backfill(self)
+
+    @_mapped
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
+        query = {"owner_id": None, "listing_checked": None, "_id": {"$gt": _text("after_id", after_id)}}
+        found = (await self._col(AGGREGATES)).find(query, {"_id": 1}).sort("_id", 1).limit(int(limit))
+        return [doc["_id"] async for doc in found]
+
+    @_mapped
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        frames = await self._col(FRAMES)
+        edges = []
+        for direction in (1, -1):
+            doc = await frames.find_one(
+                {"aggregate_id": _text("aggregate_id", aggregate_id)}, sort=[("version", direction), ("seq", direction)]
+            )
+            edges.append(None if doc is None else self._decode([doc])[0])
+        return edges[0], edges[1]
+
+    @_mapped
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        aggregates = await self._col(AGGREGATES)
+        unplaced = {"_id": _text("aggregate_id", aggregate_id), "owner_id": None, "listing_checked": None}
+        if fields is None:
+            result = await aggregates.update_one(unplaced, {"$set": {"listing_checked": True}})
+            return result.modified_count == 1
+        owner, created, last = fields
+        # updated_at first, so a crash between the two writes is repaired by the next run (the row is still
+        # un-owned and is picked up again).
+        await aggregates.update_one({"_id": aggregate_id, "updated_at": None}, {"$set": {"updated_at": _ts(last)}})
+        result = await aggregates.update_one(unplaced, {"$set": {"owner_id": owner, "created_at": _ts(created)}})
+        return result.modified_count == 1
+
+    @_mapped
     async def get_op_record(self, key: str, op_id: str, now: datetime) -> OpRecord | None:
         query = {"key": _text("key", key), "op_id": _text("op_id", op_id)}
         doc = await (await self._col(OP_RECORDS)).find_one(query)
@@ -611,6 +704,25 @@ class MongoStore:
         client = await self.open()
         return client[self._settings.database][name]
 
+    async def _check_listing_index(self) -> None:
+        """Listing needs the owner index that `setup()` makes. A database set up by an earlier release has none
+        until `setup()` is run again, so this names that step instead of scanning every aggregate."""
+        if self._listing_ready:
+            return
+        try:
+            have = {i["name"]: i async for i in await (await self._col(AGGREGATES)).list_indexes()}
+        except OperationFailure as exc:
+            if exc.code != _NAMESPACE_NOT_FOUND:
+                raise
+            have = {}
+        wanted = {i.document["name"]: _definition(i.document) for i in _LISTING_INDEXES[AGGREGATES]}
+        if any(name not in have or _definition(have[name]) != definition for name, definition in wanted.items()):
+            raise MongoNotSetUpError(
+                f"index {LISTING_INDEX!r} on {AGGREGATES!r} is missing: run MongoStore.setup() once to add it "
+                "(it does not touch existing data), then MongoStore.backfill_listing() for older aggregates"
+            )
+        self._listing_ready = True
+
     async def _transaction(self, body: Callable[[AsyncClientSession], Awaitable[_T]]) -> _T:
         """Run `body` in a snapshot transaction. `with_transaction` re-runs it for transient errors only, so
         `body` must keep no state of its own between runs."""
@@ -705,17 +817,29 @@ class MongoStore:
             "version": c.new_version,
             "state": _dump(c.state),
         }
+        if c.at is not None:  # a commit with no time leaves updated_at where it was
+            doc["updated_at"] = _ts(c.at)
         if c.expected_version is None:
             if await col.find_one({"_id": c.aggregate_id}, session=session) is None:
                 try:
-                    await col.insert_one({"_id": c.aggregate_id, **doc}, session=session)
+                    # owner_id and created_at are written here only; later commits $set `doc`, which has neither.
+                    await col.insert_one(
+                        {
+                            "_id": c.aggregate_id,
+                            **doc,
+                            "updated_at": _opt_ts(c.at),
+                            "owner_id": c.owner_id,
+                            "created_at": _opt_ts(c.at),
+                        },
+                        session=session,
+                    )
                     return
                 except DuplicateKeyError:
                     pass
                 raise _CreateRace
         else:
-            result = await col.replace_one(
-                {"_id": c.aggregate_id, "version": int(c.expected_version)}, doc, session=session
+            result = await col.update_one(
+                {"_id": c.aggregate_id, "version": int(c.expected_version)}, {"$set": doc}, session=session
             )
             if result.matched_count == 1:
                 return

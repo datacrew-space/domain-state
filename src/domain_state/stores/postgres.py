@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -23,7 +23,16 @@ import asyncpg
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import FRAME_LIST, Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import (
+    Commit,
+    ListedAggregate,
+    ListingBackfill,
+    ListPosition,
+    OpRecord,
+    OutboxEntry,
+    StoredAggregate,
+)
+from domain_state.stores._listing import run_backfill
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
@@ -48,6 +57,20 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
 """
+_LISTING_INDEX = "CREATE INDEX IF NOT EXISTS aggregates_by_owner ON aggregates (owner_id, updated_at DESC, id DESC)"
+# Listing columns for a database made by an earlier version. They are added only when missing (`ADD COLUMN IF NOT
+# EXISTS` would take an exclusive table lock on every start), nullable so the change is instant. The index is
+# created only when `pg_indexes` does not list it: `CREATE INDEX IF NOT EXISTS` takes a lock on the table before it
+# notices the index exists, so running it on every start would block writes for no reason. The first start after
+# an upgrade does build it (not concurrently, under the schema advisory lock), which blocks writes to `aggregates`
+# for the time that takes; on a large table create it beforehand with `CREATE INDEX CONCURRENTLY`.
+_LISTING_COLUMNS = (
+    ("owner_id", "TEXT"),
+    ("created_at", "TIMESTAMPTZ"),
+    ("updated_at", "TIMESTAMPTZ"),
+    ("listing_checked", "BOOLEAN"),  # true once a backfill found no owner to give: it is not looked at again
+)
+_LISTING_INDEX_NAME = "aggregates_by_owner"
 
 _SCHEMA_LOCK = 0x646F6D7374  # pg_advisory_xact_lock key serialising concurrent ensure_schema calls
 
@@ -68,6 +91,23 @@ async def ensure_schema(conn: asyncpg.Connection, schema: str | None = None) -> 
             await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{_check_schema(schema)}"')
             await conn.execute(f'SET LOCAL search_path TO "{schema}"')
         await conn.execute(_DDL)
+        have = {
+            row["column_name"]
+            for row in await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'aggregates'"
+            )
+        }
+        for name, kind in _LISTING_COLUMNS:
+            if name not in have:
+                await conn.execute(f"ALTER TABLE aggregates ADD COLUMN {name} {kind}")
+        indexed = await conn.fetchval(
+            "SELECT true FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'aggregates' "
+            "AND indexname = $1",
+            _LISTING_INDEX_NAME,
+        )
+        if not indexed:
+            await conn.execute(_LISTING_INDEX)
 
 
 class PostgresStore:
@@ -180,6 +220,84 @@ class PostgresStore:
                 item_id,
             )
 
+    # --- ListingStore port ------------------------------------------------------------------------
+
+    async def list_owned(
+        self, owner_id: str, types: Sequence[str], *, limit: int, after: ListPosition | None = None
+    ) -> list[ListedAggregate]:
+        pool = await self.open()
+        rows = await pool.fetch(
+            """
+            SELECT id, type, scope_id, version, state, created_at, updated_at FROM aggregates
+            WHERE owner_id = $1 AND type = ANY($2::text[]) AND created_at IS NOT NULL AND updated_at IS NOT NULL
+              AND ($3::timestamptz IS NULL OR (updated_at, id) < ($3, $4))
+            ORDER BY updated_at DESC, id DESC LIMIT $5
+            """,
+            owner_id,
+            list(types),
+            after.updated_at if after is not None else None,
+            after.id if after is not None else None,
+            limit,
+        )
+        return [
+            ListedAggregate(
+                id=row["id"],
+                type=row["type"],
+                scope_id=row["scope_id"],
+                version=row["version"],
+                state=json.loads(row["state"]),
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        ]
+
+    async def backfill_listing(self) -> ListingBackfill:
+        return await run_backfill(self)
+
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
+        pool = await self.open()
+        rows = await pool.fetch(
+            "SELECT id FROM aggregates WHERE owner_id IS NULL AND listing_checked IS NULL AND id > $1 "
+            "ORDER BY id LIMIT $2",
+            after_id,
+            limit,
+        )
+        return [row["id"] for row in rows]
+
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        pool = await self.open()
+        async with pool.acquire() as conn:
+            return await self._edge_frame(conn, aggregate_id, "ASC"), await self._edge_frame(conn, aggregate_id, "DESC")
+
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        pool = await self.open()
+        if fields is None:
+            status = await pool.execute(
+                "UPDATE aggregates SET listing_checked = true "
+                "WHERE id = $1 AND owner_id IS NULL AND listing_checked IS NULL",
+                aggregate_id,
+            )
+        else:
+            owner, created, last = fields
+            status = await pool.execute(
+                "UPDATE aggregates SET owner_id = $2, created_at = $3, updated_at = COALESCE(updated_at, $4) "
+                "WHERE id = $1 AND owner_id IS NULL AND listing_checked IS NULL",
+                aggregate_id,
+                owner,
+                created,
+                last,
+            )
+        return status.endswith(" 1")
+
+    @staticmethod
+    async def _edge_frame(conn: asyncpg.Connection, aggregate_id: str, order: str) -> Frame | None:
+        body = await conn.fetchval(
+            f"SELECT body FROM frames WHERE aggregate_id = $1 ORDER BY version {order}, seq {order} LIMIT 1",
+            aggregate_id,
+        )
+        return None if body is None else FRAME_LIST.validate_json("[" + body + "]")[0]
+
     # --- OutboxStore port -------------------------------------------------------------------------
 
     async def claim_outbox(
@@ -277,17 +395,20 @@ class PostgresStore:
         state = json.dumps(c.state)
         if c.expected_version is None:
             landed = await conn.fetchval(
-                "INSERT INTO aggregates (id, type, scope_id, version, state) VALUES ($1, $2, $3, $4, $5::jsonb) "
-                "ON CONFLICT (id) DO NOTHING RETURNING true",
+                "INSERT INTO aggregates (id, type, scope_id, version, state, owner_id, created_at, updated_at) "
+                "VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $7) ON CONFLICT (id) DO NOTHING RETURNING true",
                 c.aggregate_id,
                 c.aggregate_type,
                 c.scope_id,
                 c.new_version,
                 state,
+                c.owner_id,
+                c.at,
             )
         else:
             landed = await conn.fetchval(
-                "UPDATE aggregates SET type = $2, scope_id = $3, version = $4, state = $5::jsonb "
+                "UPDATE aggregates SET type = $2, scope_id = $3, version = $4, state = $5::jsonb, "
+                "updated_at = COALESCE($7, updated_at) "
                 "WHERE id = $1 AND version = $6 RETURNING true",
                 c.aggregate_id,
                 c.aggregate_type,
@@ -295,6 +416,7 @@ class PostgresStore:
                 c.new_version,
                 state,
                 c.expected_version,
+                c.at,
             )
         if not landed:
             current = await conn.fetchval("SELECT version FROM aggregates WHERE id = $1", c.aggregate_id)
