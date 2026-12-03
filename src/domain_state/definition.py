@@ -204,6 +204,9 @@ class AggregateType:
         self.item_hooks: list[ItemHook] = []
         self.outline_model: type[Outline] = Outline
         self.outline_extras_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        self.is_listable = False
+        self.list_summary: Callable[[dict[str, Any]], Any] | None = None
+        self.list_summary_model: type[BaseModel] | None = None
         self._validate()
 
     def _validate(self) -> None:
@@ -326,6 +329,27 @@ class AggregateType:
         type; its messages are written to the outbox in the same transaction (R32). Usable as a decorator."""
         self.outbox_producers.append(producer)
         return producer
+
+    def listable(
+        self,
+        *,
+        summary: Callable[[dict[str, Any]], Any] | None = None,
+        summary_model: type[BaseModel] | None = None,
+    ) -> None:
+        """Let a caller list the aggregates of this type they own (`DomainService.list_own`, `GET /{path}`).
+        Listing is opt-in per type: a private kind such as a per-user draft never declares it, so it can never be
+        listed. `summary(state)` takes the loaded aggregate state and returns the few labels a list row shows, as
+        a dict or a `summary_model` instance (the model also types the OpenAPI row); without it a row has an empty
+        summary. Rows never carry the state itself."""
+        if self.is_listable:
+            raise ValueError(f"{self.name} is already listable")
+        if summary_model is not None and not (isinstance(summary_model, type) and issubclass(summary_model, BaseModel)):
+            raise ValueError(f"{self.name}: summary_model {summary_model!r} must be a pydantic model class")
+        if summary_model is not None and summary is None:
+            raise ValueError(f"{self.name}: summary_model needs a summary function")
+        self.is_listable = True
+        self.list_summary = summary
+        self.list_summary_model = summary_model
 
     def outline_extras(
         self, model: type[Outline]

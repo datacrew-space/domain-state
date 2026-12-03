@@ -9,9 +9,12 @@ from domain_state.ops import OpContext
 from domain_state.ports import AllowAllAuthorizer
 from domain_state.service import DomainService
 from domain_state.stores.memory import InMemoryStore
+from domain_state.stores.sqlite import SqliteStore
 from domain_state.types import ActorKind, Principal
 from examples import estimate_domain
 from tests import research_domain
+from tests.mongo_support import MONGO, mongo_store
+from tests.postgres_support import POSTGRES, postgres_store
 
 OWNER = Principal(actor_id="u-owner", actor_kind=ActorKind.human, role="owner")
 EDITOR = Principal(actor_id="u-editor", actor_kind=ActorKind.human, role="editor")
@@ -67,3 +70,18 @@ async def estimate(estimates) -> str:
 async def project(research) -> str:
     result = await research.create("project", {"title": "Hunt"}, ctx())
     return result.aggregate_id
+
+
+@pytest.fixture(params=["memory", "sqlite", POSTGRES, MONGO])
+async def every_store(request, tmp_path):
+    """Each store adapter in turn: the in-process ones always, Postgres and MongoDB when CI provides them."""
+    if request.param == "postgres":
+        async with postgres_store() as pg:
+            yield pg
+    elif request.param == "mongo":
+        async with mongo_store() as mongo:
+            yield mongo
+    elif request.param == "memory":
+        yield InMemoryStore()
+    else:
+        yield SqliteStore(str(tmp_path / "state.db"))

@@ -8,12 +8,30 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import (
+    Commit,
+    ListedAggregate,
+    ListingBackfill,
+    ListPosition,
+    OpRecord,
+    OutboxEntry,
+    StoredAggregate,
+)
+from domain_state.stores._listing import run_backfill
+
+
+@dataclass
+class _Listing:
+    owner_id: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+    checked: bool = False
 
 
 class InMemoryStore:
@@ -22,6 +40,7 @@ class InMemoryStore:
         self._aggregates: dict[str, StoredAggregate] = {}
         self._frames: dict[str, list[Frame]] = {}
         self._floor: dict[str, int] = {}
+        self._listing: dict[str, _Listing] = {}
         self._op_records: dict[tuple[str, str], OpRecord] = {}
         self._outbox: dict[str, OutboxEntry] = {}
         self._before_commit: list[Callable[[], Awaitable[object]]] = []
@@ -59,6 +78,10 @@ class InMemoryStore:
                 version=commit.new_version,
                 state=copy.deepcopy(commit.state),
             )
+            if current is None:
+                self._listing[commit.aggregate_id] = _Listing(commit.owner_id, commit.at, commit.at)
+            elif commit.at is not None:
+                self._listing[commit.aggregate_id].updated_at = commit.at
             self._frames.setdefault(commit.aggregate_id, []).extend(commit.frames)
             if record is not None:
                 self._op_records[(record.key, record.op_id)] = record
@@ -97,6 +120,60 @@ class InMemoryStore:
         async with self._lock:
             for entry_id in entry_ids:
                 self._outbox.pop(entry_id, None)
+
+    # --- ListingStore port ------------------------------------------------------------------------
+
+    async def list_owned(
+        self, owner_id: str, types: Sequence[str], *, limit: int, after: ListPosition | None = None
+    ) -> list[ListedAggregate]:
+        async with self._lock:
+            found = []
+            for aggregate_id, meta in self._listing.items():
+                stored = self._aggregates[aggregate_id]
+                if meta.owner_id is None or meta.owner_id != owner_id or stored.type not in types:
+                    continue
+                if meta.created_at is None or meta.updated_at is None:
+                    continue
+                if after is not None and (meta.updated_at, aggregate_id) >= (after.updated_at, after.id):
+                    continue
+                found.append(
+                    ListedAggregate(
+                        id=aggregate_id,
+                        type=stored.type,
+                        scope_id=stored.scope_id,
+                        version=stored.version,
+                        state=copy.deepcopy(stored.state),
+                        created_at=meta.created_at,
+                        updated_at=meta.updated_at,
+                    )
+                )
+            found.sort(key=lambda row: (row.updated_at, row.id), reverse=True)
+            return found[:limit]
+
+    async def backfill_listing(self) -> ListingBackfill:
+        return await run_backfill(self)
+
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
+        async with self._lock:
+            ids = sorted(i for i, meta in self._listing.items() if meta.owner_id is None and not meta.checked)
+            return [i for i in ids if i > after_id][:limit]
+
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        async with self._lock:
+            frames = self._frames.get(aggregate_id, [])
+            return (frames[0], frames[-1]) if frames else (None, None)
+
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        async with self._lock:
+            meta = self._listing[aggregate_id]
+            if meta.owner_id is not None or meta.checked:
+                return False
+            if fields is None:
+                meta.checked = True
+            else:
+                meta.owner_id, meta.created_at = fields[0], fields[1]
+                meta.updated_at = meta.updated_at or fields[2]
+            return True
 
     # --- test hooks -------------------------------------------------------------------------------
 

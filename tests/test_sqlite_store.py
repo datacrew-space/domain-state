@@ -13,7 +13,7 @@ from domain_state.service import DomainService
 from domain_state.stores.sqlite import SqliteStore
 from examples import estimate_domain
 from tests.conftest import OWNER, FakeClock, ctx
-from tests.test_store_contract import _commit, _frame
+from tests.test_store_contract import _commit, _frame, _listed_commit
 
 
 @pytest.fixture
@@ -81,3 +81,30 @@ async def test_estimate_example_runs_end_to_end_on_sqlite(db_path):
     read = await reopened.get("estimate", aid, OWNER)
     assert read.aggregate["total"] == 34.0
     assert read.version == 3
+
+
+OLD_AGGREGATES = (
+    "CREATE TABLE aggregates (id TEXT PRIMARY KEY, type TEXT NOT NULL, scope_id TEXT, version INTEGER NOT NULL, "
+    "state TEXT NOT NULL)"
+)
+
+
+async def test_a_file_made_before_listing_opens_keeps_its_rows_and_lists_them_after_backfill(db_path):
+    """The schema as the last release made it: no owner or time columns. Opening adds them; nothing is lost."""
+    old = sqlite3.connect(db_path)
+    old.execute(OLD_AGGREGATES)
+    old.execute("INSERT INTO aggregates VALUES ('old', 'thing', NULL, 1, '{\"id\": \"old\"}')")
+    old.commit()
+    old.close()
+
+    store = SqliteStore(db_path)
+    try:
+        assert (await store.load("old")).state == {"id": "old"}
+        assert await store.list_owned("u1", ["thing"], limit=10) == []
+        await store.commit(_listed_commit("fresh", "u1", 1))
+        assert [r.id for r in await store.list_owned("u1", ["thing"], limit=10)] == ["fresh"]
+        assert (await store.backfill_listing()).skipped_sample == ["old"]  # no creation frame was ever written for it
+    finally:
+        store.close()
+    reopened = SqliteStore(db_path)  # opening twice is harmless
+    reopened.close()

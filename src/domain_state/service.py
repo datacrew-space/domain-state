@@ -8,6 +8,7 @@ catches a DomainError except to retry a commutative CAS loss (D2) or to name a f
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -16,12 +17,15 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
+from domain_state._listing import ListSummaryError, ListSummaryWarning, decode_cursor, encode_cursor, summarize
 from domain_state.definition import AggregateType, Domain, OutlineExtrasError
 from domain_state.errors import (
     DomainError,
     FieldNotWritableError,
     IdempotencyMismatchError,
+    ListingNotSupportedError,
     NotFoundError,
+    NotListableError,
     OpRecordTakenError,
     RefBrokenError,
     TurnInProgressError,
@@ -42,6 +46,8 @@ from domain_state.ops import (
     CreateItem,
     DeleteItem,
     ItemRead,
+    ListPage,
+    ListRow,
     Move,
     MutationResult,
     Op,
@@ -68,6 +74,9 @@ from domain_state.ports import (
     EventSinkHandler,
     IdFactory,
     InspectableTurnLock,
+    ListingBackfill,
+    ListingStore,
+    ListPosition,
     OpRecord,
     OutboxEntry,
     OutboxHandler,
@@ -84,7 +93,9 @@ from domain_state.refs import RefResolver
 from domain_state.turns import InMemoryTurnLock, Turn
 
 DEFAULT_TURN_TTL = timedelta(minutes=5)
-from domain_state.types import Concurrency, Principal
+DEFAULT_LIST_LIMIT = 25
+MAX_LIST_LIMIT = 100
+from domain_state.types import ActorKind, Concurrency, Principal
 
 _OPS = TypeAdapter(list[Op])
 
@@ -116,6 +127,7 @@ class DomainService:
         turn_lock: TurnLock | None = None,
         turn_ttl: timedelta = DEFAULT_TURN_TTL,
         ref_resolver: RefResolver | None = None,
+        max_list_limit: int = MAX_LIST_LIMIT,
     ) -> None:
         self.domain = domain
         self.store = store
@@ -131,6 +143,7 @@ class DomainService:
         self.turn_lock: TurnLock = turn_lock if turn_lock is not None else InMemoryTurnLock()
         self.turn_ttl = turn_ttl
         self.ref_resolver = ref_resolver
+        self.max_list_limit = max_list_limit
         self._outbox_store: OutboxStore | None = store if isinstance(store, OutboxStore) else None
 
     # --- loading and checks --------------------------------------------------------------------
@@ -218,6 +231,8 @@ class DomainService:
                 aggregate_id=work.aggregate_id,
                 aggregate_type=work.at.name,
                 scope_id=work.state.get("scope_id"),
+                owner_id=self._owner_of_new(work) if stored is None else None,
+                at=work.now,
                 expected_version=stored.version if stored is not None else None,
                 new_version=work.new_version,
                 state=work.state,
@@ -233,6 +248,14 @@ class DomainService:
         delivered, failed = await self._deliver(entries)
         await self._outbox_store.mark_outbox_done(delivered)
         return [f"outbox delivery deferred ({detail}); relay_outbox will retry it." for detail in failed.values()]
+
+    @staticmethod
+    def _owner_of_new(work: _Working) -> str | None:
+        """Who owns an aggregate this commit creates: the person who made it, by their verified `actor_id`. An
+        agent, system or link principal owns nothing, so what they create is not in anyone's list (an app that
+        wants a person to own agent-made aggregates has them created under that person's principal)."""
+        principal = work.ctx.principal
+        return principal.actor_id if principal.actor_kind is ActorKind.human and principal.actor_id else None
 
     def _outbox_entries(self, work: _Working) -> list[OutboxEntry]:
         messages: list[OutboxMessage] = []
@@ -669,6 +692,76 @@ class DomainService:
     @staticmethod
     def _turn_key(at: AggregateType, aggregate_id: str) -> str:
         return f"{at.name}:{aggregate_id}"
+
+    # --- listing -------------------------------------------------------------------------------
+
+    def require_listing(self) -> ListingStore:
+        """The store as a `ListingStore`, or `ListingNotSupportedError` naming the store class."""
+        if not isinstance(self.store, ListingStore):
+            raise ListingNotSupportedError(
+                f"{type(self.store).__name__} cannot list aggregates: implement ListingStore "
+                "(list_owned and backfill_listing), or use a store that does (memory, sqlite, postgres, mongo)"
+            )
+        return self.store
+
+    async def list_own(
+        self, type_name: str, principal: Principal, *, limit: int | None = None, cursor: str | None = None
+    ) -> ListPage:
+        """The aggregates of `type_name` that `principal` created, newest activity first, one page at a time.
+
+        Found by the principal's verified `actor_id` (never an email), in the store's own query. `limit` is capped
+        at `max_list_limit`; `cursor` is a previous page's `next_cursor`. The authorizer is still asked about every
+        row, so a row it refuses is left out (a page may then be short while `next_cursor` is set). A write between
+        two pages moves that row to the top, so a walk never repeats a row; one already passed can be missed."""
+        at = self.domain.type(type_name)
+        if not at.is_listable:
+            raise NotListableError(f"{type_name} was not declared listable: call listable() on its aggregate type")
+        store = self.require_listing()
+        if limit is None:
+            limit = min(DEFAULT_LIST_LIMIT, self.max_list_limit)
+        elif limit < 1:
+            raise ValidationFailedError("limit must be at least 1", field="limit")
+        limit = min(limit, self.max_list_limit)
+        owner_id = principal.actor_id
+        after = decode_cursor(cursor, owner_id, type_name) if cursor is not None else None
+        rows = await store.list_owned(owner_id, [type_name], limit=limit + 1, after=after) if owner_id else []
+        more = len(rows) > limit
+        rows = rows[:limit]
+        items = []
+        for row in rows:
+            if not await self.authorizer.can_read(
+                principal, AggregateMeta(type=type_name, id=row.id, scope_id=row.scope_id)
+            ):
+                continue
+            state = at.cls.upcast(row.state)
+            try:
+                summary = summarize(at.list_summary, state)
+            except ListSummaryError as err:
+                # One bad row must not fail the page for its owner on every visit: it is listed with no summary
+                # and a `ListSummaryWarning` names it (the repository's ruff base bans the standard logger).
+                warnings.warn(
+                    f"list summary left out for {type_name} {row.id}: {err}", ListSummaryWarning, stacklevel=2
+                )
+                summary = None
+            items.append(
+                ListRow(
+                    id=row.id,
+                    kind=type_name,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    summary=summary,
+                )
+            )
+        next_cursor = None
+        if more:
+            last = rows[-1]
+            next_cursor = encode_cursor(ListPosition(updated_at=last.updated_at, id=last.id), owner_id, type_name)
+        return ListPage(items=items, next_cursor=next_cursor)
+
+    async def backfill_listing(self) -> ListingBackfill:
+        """One-off setup for a database written before listing existed: give its aggregates an owner and times
+        from their creation frames (see `ListingStore.backfill_listing`). Repeatable."""
+        return await self.require_listing().backfill_listing()
 
     # --- reads ---------------------------------------------------------------------------------
 
