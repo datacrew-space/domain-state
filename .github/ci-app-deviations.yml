@@ -1,0 +1,5 @@
+# Differences between this repo's callers and the scaffold of app-baseline, each with its reason.
+- workflow: claude-code-review.yml
+  field: jobs.runner.with.trusted-actors
+  value: '["jaewilson07","alix-at-dc"]'
+  reason: The repository variable CI_TRUSTED_ACTORS is not set here, so reading it would move the review to GitHub-hosted runners; the list stays literal until the owner sets the variable.
