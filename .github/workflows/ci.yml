@@ -204,6 +204,26 @@ jobs:
               exit 1
           fi
 
+      # The floor in pyproject.toml (`pymongo>=4.17`) is only a promise if the Mongo cases pass on it. Keep this
+      # version equal to that floor. It is 4.17 because `with_transaction` honours `pymongo.timeout` from 4.17.0;
+      # on 4.13 to 4.16 it re-runs a failing commit for 120 s whatever the deadline (the floor run hung there).
+      - name: Mongo cases on the declared pymongo floor
+        run: |
+          # Without this, tee's exit code would hide a failing pytest.
+          set -o pipefail
+          pip install "pymongo==4.17.0"
+          python -c "import pymongo; assert pymongo.version == '4.17.0', pymongo.version"
+          # Streamed (not captured) and bounded, so a hang shows which test it is in.
+          timeout 420 pytest tests -m mongo -rs -v --durations=15 2>&1 | tee "$RUNNER_TEMP/floor.log"
+          if grep -qE "SKIPPED|skipped" "$RUNNER_TEMP/floor.log"; then
+              echo "::error::Mongo tests were skipped; the database is not reachable"
+              exit 1
+          fi
+          if ! grep -qE "[0-9]+ passed" "$RUNNER_TEMP/floor.log"; then
+              echo "::error::no Mongo test passed"
+              exit 1
+          fi
+
       - name: Postgres cases must not be skipped
         run: |
           out=$(pytest tests -m postgres -rs -q 2>&1) || { echo "$out"; exit 1; }

@@ -105,6 +105,20 @@ async def failpoint(commands: list[str], *, mode: object = "alwaysOn", **data: o
         await client.close()
 
 
+async def end_open_transactions() -> None:
+    """Make the server drop every open session, and with them the transactions a failed commit left behind.
+    When a commit's outcome is unknown the driver cannot abort it, so the server keeps its locks until
+    `transactionLifetimeLimitSeconds` (60 s) passes, which would block a replay of the commit and the
+    `drop_database` of the test's teardown for that long."""
+    from pymongo import AsyncMongoClient
+
+    client = AsyncMongoClient(URI, serverSelectionTimeoutMS=10000, appname="kill-sessions")
+    try:
+        await client.admin.command("killAllSessions", [])
+    finally:
+        await client.close()
+
+
 @asynccontextmanager
 async def mongo_store(
     database: str | None = None, *, setup: bool = True, store_class: type | None = None, **settings_kwargs
