@@ -9,8 +9,12 @@
 #
 # MongoDB: same reason, same shape. The job installs a pinned mongod release (sha256-checked) inside the job,
 # starts a single-node replica set (transactions need one) on 27017 and a standalone on 27018 (for the
-# "transactions unsupported" refusal), both on a throwaway data directory. DOMAIN_STATE_REQUIRE_MONGO=1 makes
-# the mongo cases fail, never skip, when the server is missing.
+# "transactions unsupported" refusal), both on a throwaway data directory. A third mongod (27019) runs a
+# single-node replica set with access control on (a generated keyfile); the job creates an admin and a login
+# with readWrite on the one database `ds_auth_allowed` from generated passwords that are masked and never
+# printed, for the allow and deny tests. The first replica set runs with enableTestCommands so a test can
+# inject a failure with `configureFailPoint`. DOMAIN_STATE_REQUIRE_MONGO=1 makes the mongo cases fail, never
+# skip, when the server is missing.
 # Caller for the shared CI. Keep the jobs you use and delete the rest.
 # Pin `uses:` and `tooling-ref` to the same reviewed commit SHA of datacrew-space/ci-workflows
 # (change both together when you bump). A bump is then one reviewed change per repository.
@@ -52,8 +56,9 @@ jobs:
       DOMAIN_STATE_TEST_POSTGRES_DSN: postgresql://postgres:test@127.0.0.1:5432/domain_state_test
       DOMAIN_STATE_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
       DOMAIN_STATE_TEST_MONGO_STANDALONE_URI: mongodb://127.0.0.1:27018/?directConnection=true
+      DOMAIN_STATE_TEST_MONGO_AUTH_DATABASE: ds_auth_allowed
       DOMAIN_STATE_REQUIRE_MONGO: "1"
-      MONGODB_VERSION: "8.0.4"
+      MONGODB_VERSION: "8.0.9"
 
     steps:
       - uses: actions/checkout@v4
@@ -82,9 +87,9 @@ jobs:
           SUDO=""; if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
           . /etc/os-release
           case "${ID}${VERSION_ID}" in
-            ubuntu22.04) DISTRO=ubuntu2204; SHA=379af0b4faeb8d5263ed4024ff0781021578fbbc0744b368c245fa8045824155 ;;
-            ubuntu24.04) DISTRO=ubuntu2404; SHA=ef141c0827e8c39b8635f388e7ed1895b2adef6bb58cc3126ebe7898d18920bb ;;
-            debian12) DISTRO=debian12; SHA=ea9accea788f0530eb7405b1457848463a50a037ed83edf50096da73310b3add ;;
+            ubuntu22.04) DISTRO=ubuntu2204; SHA=d3f4faa45247938514a89c3ac980d6bb8b1247d3dbd416c5119be891c66caf58 ;;
+            ubuntu24.04) DISTRO=ubuntu2404; SHA=f0ff41c3f20061f10b49e53dea0b140f8fa440bccdd740554f2a72d9ed8f1b96 ;;
+            debian12) DISTRO=debian12; SHA=66d3f926074c62ffc33537cbe6892d02430b529962bdc09446c0c4b1ee708667 ;;
             *) echo "::error::no pinned MongoDB ${MONGODB_VERSION} tarball for ${ID} ${VERSION_ID}"; exit 1 ;;
           esac
           $SUDO apt-get update -qq
@@ -92,12 +97,19 @@ jobs:
           NAME="mongodb-linux-x86_64-${DISTRO}-${MONGODB_VERSION}"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/mongo.tgz" "https://fastdl.mongodb.org/linux/${NAME}.tgz"
           echo "${SHA}  $RUNNER_TEMP/mongo.tgz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/mongo-bin" "$RUNNER_TEMP/mongo-rs" "$RUNNER_TEMP/mongo-solo"
+          mkdir -p "$RUNNER_TEMP/mongo-bin" "$RUNNER_TEMP/mongo-rs" "$RUNNER_TEMP/mongo-solo" "$RUNNER_TEMP/mongo-auth"
           tar -xzf "$RUNNER_TEMP/mongo.tgz" -C "$RUNNER_TEMP/mongo-bin" --strip-components=2 "${NAME}/bin/mongod"
           MONGOD="$RUNNER_TEMP/mongo-bin/mongod"
           "$MONGOD" --version | head -1
-          "$MONGOD" --replSet rs0 --bind_ip 127.0.0.1 --port 27017 --dbpath "$RUNNER_TEMP/mongo-rs"               --logpath "$RUNNER_TEMP/mongo-rs.log" --fork >/dev/null
-          "$MONGOD" --bind_ip 127.0.0.1 --port 27018 --dbpath "$RUNNER_TEMP/mongo-solo"               --logpath "$RUNNER_TEMP/mongo-solo.log" --fork >/dev/null
+          "$MONGOD" --replSet rs0 --bind_ip 127.0.0.1 --port 27017 --dbpath "$RUNNER_TEMP/mongo-rs" \
+              --setParameter enableTestCommands=1 --logpath "$RUNNER_TEMP/mongo-rs.log" --fork >/dev/null
+          "$MONGOD" --bind_ip 127.0.0.1 --port 27018 --dbpath "$RUNNER_TEMP/mongo-solo" \
+              --logpath "$RUNNER_TEMP/mongo-solo.log" --fork >/dev/null
+          # Access control needs a keyfile on a replica set. It is generated here, never printed, mode 0600.
+          head -c 48 /dev/urandom | base64 | tr -d '\n' > "$RUNNER_TEMP/mongo-auth.key"
+          chmod 600 "$RUNNER_TEMP/mongo-auth.key"
+          "$MONGOD" --replSet rsauth --keyFile "$RUNNER_TEMP/mongo-auth.key" --bind_ip 127.0.0.1 --port 27019 \
+              --dbpath "$RUNNER_TEMP/mongo-auth" --logpath "$RUNNER_TEMP/mongo-auth.log" --fork >/dev/null
 
       - uses: actions/setup-python@v5
         with:
@@ -120,6 +132,43 @@ jobs:
           else:
               raise SystemExit("the replica set never elected a primary")
           print("replica set ready")
+          PY
+
+      # The localhost exception allows replSetInitiate and the first user on an empty auth-enabled server. The
+      # passwords are generated here, masked before they reach any output, and handed to the tests through
+      # GITHUB_ENV. Nothing prints them.
+      - name: Initiate the auth-enabled MongoDB and create its logins
+        run: |
+          python - <<'PY'
+          import os
+          import secrets
+          import time
+          from pymongo import MongoClient
+
+          admin_pw, app_pw = secrets.token_hex(16), secrets.token_hex(16)
+          for secret in (admin_pw, app_pw):
+              print(f"::add-mask::{secret}")
+          database = os.environ["DOMAIN_STATE_TEST_MONGO_AUTH_DATABASE"]
+          direct = "mongodb://127.0.0.1:27019/?directConnection=true"
+          client = MongoClient(direct, serverSelectionTimeoutMS=30000)
+          member = {"_id": 0, "host": "127.0.0.1:27019"}
+          client.admin.command("replSetInitiate", {"_id": "rsauth", "members": [member]})
+          for _ in range(60):
+              if client.admin.command("hello").get("isWritablePrimary"):
+                  break
+              time.sleep(1)
+          else:
+              raise SystemExit("the auth replica set never elected a primary")
+          client.admin.command("createUser", "ci_admin", pwd=admin_pw, roles=["root"])  # pragma: allowlist secret
+          client.close()
+          admin = MongoClient(direct, username="ci_admin", password=admin_pw, authSource="admin")  # pragma: allowlist secret
+          admin.admin.command("createUser", "ci_app", pwd=app_pw, roles=[{"role": "readWrite", "db": database}])
+          admin.close()
+          rs = "127.0.0.1:27019/?authSource=admin&replicaSet=rsauth"
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"DOMAIN_STATE_TEST_MONGO_AUTH_URI=mongodb://ci_app:{app_pw}@{rs}\n")
+              env.write(f"DOMAIN_STATE_TEST_MONGO_AUTH_ADMIN_URI=mongodb://ci_admin:{admin_pw}@{rs}\n")
+          print("auth replica set ready, logins created")
           PY
 
       - name: Unit tests, SQLite, Postgres and Mongo store tests
