@@ -9,21 +9,33 @@ set, and fail instead when `DOMAIN_STATE_REQUIRE_MONGO=1` (tests/mongo_support.p
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 from datetime import UTC, datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import pytest
 from pydantic import ValidationError
+from pymongo import AsyncMongoClient, IndexModel, ReadPreference, client_session_shared
+from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.errors import OperationFailure
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import ItemCreated
 from domain_state.ports import AllowAllAuthorizer, OpRecord, OutboxEntry
 from domain_state.service import DomainService
+from domain_state.stores import mongo as mongo_module
 from domain_state.stores.mongo import (
+    AGGREGATES,
     InvalidStoreKeyError,
+    MongoAuthorizationError,
+    MongoCommitUnknownError,
+    MongoConfigurationError,
     MongoConnectionError,
     MongoDocumentTooLargeError,
+    MongoIndexConflictError,
     MongoNotSetUpError,
+    MongoOperationError,
     MongoSettings,
     MongoStore,
     MongoTransactionsUnsupportedError,
@@ -31,12 +43,17 @@ from domain_state.stores.mongo import (
 from examples import estimate_domain
 from tests.conftest import OWNER, FakeClock, ctx
 from tests.mongo_support import (
+    AUTH_ADMIN_URI,
+    AUTH_DATABASE,
+    AUTH_URI,
     REQUIRED,
     STANDALONE_URI,
     URI,
+    failpoint,
     fresh_database,
     mongo_store,
     needs_mongo,
+    settings_for,
 )
 from tests.test_store_contract import ACTOR, NOW, _commit, _create_with_record, _entry, _frame
 
@@ -431,3 +448,392 @@ async def test_estimate_example_runs_end_to_end_on_mongo():
         read = await service.get("estimate", aid, OWNER)
         assert read.aggregate["total"] == 34.0
         assert read.version == 3
+
+
+# --- hardening from the review of #61 (#62) ---------------------------------------------------------------
+
+MALFORMED_URIS = [
+    f"mongodb://svc-user:{SECRET}@/?directConnection=true",
+    f"notmongodb://svc-user:{SECRET}@127.0.0.1:1/",
+    f"mongodb://svc-user:{SECRET}@127.0.0.1:99999/",
+    f"mongodb://svc-user:{SECRET}@127.0.0.1:1/?heartbeatFrequencyMS=1",
+]
+
+
+@pytest.mark.parametrize("uri", MALFORMED_URIS)
+async def test_a_malformed_uri_gives_a_named_error_that_does_not_echo_it(uri):
+    for method in ("open", "setup"):
+        store = MongoStore(MongoSettings(uri=uri, database="d"))
+        with pytest.raises(MongoConfigurationError) as caught:
+            await getattr(store, method)()
+        rendered = str(caught.value) + repr(caught.value)
+        assert SECRET not in rendered and "svc-user" not in rendered
+        assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+def test_the_pool_size_has_a_modest_default_and_is_read_from_the_environment():
+    assert MongoSettings(uri=UNREACHABLE, database="d").max_pool_size == 10
+    env = {
+        "DOMAIN_STATE_MONGO_URI": UNREACHABLE,
+        "DOMAIN_STATE_MONGO_DATABASE": "d",
+        "DOMAIN_STATE_MONGO_MAX_POOL_SIZE": "4",
+    }
+    assert MongoSettings.from_env(env).max_pool_size == 4
+    with pytest.raises(ValidationError):
+        MongoSettings(uri=UNREACHABLE, database="d", max_pool_size=0)
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_the_pool_is_bounded_by_the_setting_and_not_by_the_driver_default_or_the_uri():
+    for kwargs, wanted in (({}, 10), ({"max_pool_size": 3}, 3), ({"uri_suffix": "&maxPoolSize=50"}, 10)):
+        async with mongo_store(**kwargs) as store:
+            assert (await store.open()).options.pool_options.max_pool_size == wanted
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_commits_use_majority_writes_and_primary_reads_whatever_the_uri_says(monkeypatch):
+    seen = {}
+    original = AsyncClientSession.with_transaction
+
+    async def spy(self, callback, read_concern=None, write_concern=None, read_preference=None, max_commit_time_ms=None):
+        seen["write_concern"], seen["read_preference"] = write_concern, read_preference
+        return await original(self, callback, read_concern, write_concern, read_preference, max_commit_time_ms)
+
+    monkeypatch.setattr(AsyncClientSession, "with_transaction", spy)
+    async with mongo_store(uri_suffix="&w=1&readPreference=secondaryPreferred") as store:
+        client = await store.open()
+        assert client.write_concern.document == {"w": "majority"}
+        assert client.read_preference.mode == ReadPreference.PRIMARY.mode
+        await store.commit(_commit(None, 1))
+        assert seen["write_concern"].document == {"w": "majority"}
+        assert seen["read_preference"].mode == ReadPreference.PRIMARY.mode
+
+
+CALLS = {
+    "load": lambda s: s.load("a1"),
+    "history": lambda s: s.history("a1"),
+    "get_op_record": lambda s: s.get_op_record("a1", "k", NOW),
+    "read_frames": lambda s: s.read_frames("a1", 0),
+    "claim_outbox": lambda s: s.claim_outbox(NOW),
+    "mark_outbox_done": lambda s: s.mark_outbox_done(["e1"]),
+    "compact": lambda s: s.compact("a1", 1),
+    "purge_expired_op_records": lambda s: s.purge_expired_op_records(NOW),
+    "commit": lambda s: s.commit(_commit(1, 2, op_id="x")),
+}
+
+
+@pytest.fixture
+def short_transaction_retry(monkeypatch):
+    """`with_transaction` keeps retrying a labelled transient error for 120 s whatever `timeout_ms` says, so a
+    test that holds a failure on every attempt would wait the whole window. Two seconds proves the same mapping
+    (the error that ends the retries is the one under test) without the wait."""
+    monkeypatch.setattr(client_session_shared, "_WITH_TRANSACTION_RETRY_TIME_LIMIT", 2)
+
+
+@needs_mongo
+@pytest.mark.mongo
+@pytest.mark.parametrize("name", CALLS)
+async def test_a_connection_that_drops_after_open_is_a_named_error_without_host_or_port(name, short_transaction_retry):
+    async with mongo_store(timeout_ms=3000) as store:
+        await store.commit(_commit(None, 1))
+        async with failpoint(["find", "insert", "update", "delete"], closeConnection=True):
+            with pytest.raises(MongoConnectionError) as caught:
+                await CALLS[name](store)
+        rendered = str(caught.value) + repr(caught.value)
+        assert "127.0.0.1" not in rendered and "27017" not in rendered
+        assert caught.value.__cause__ is None and caught.value.__suppress_context__
+        assert (await store.load("a1")).version == 1  # the store recovers once the server answers again
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_refusal_by_the_server_after_open_is_a_named_error_with_its_code_only():
+    async with mongo_store() as store:
+        async with failpoint(["find"], errorCode=13):
+            with pytest.raises(MongoAuthorizationError):
+                await store.load("a1")
+        async with failpoint(["find"], errorCode=2):
+            with pytest.raises(MongoOperationError, match="code 2") as caught:
+                await store.load("a1")
+        assert "127.0.0.1" not in str(caught.value)
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_commit_whose_result_is_unknown_says_so_and_leaves_all_or_nothing(short_transaction_retry):
+    async with mongo_store(timeout_ms=2500) as store:
+        async with failpoint(["commitTransaction"], closeConnection=True):
+            with pytest.raises(MongoCommitUnknownError) as caught:
+                await store.commit(_commit(None, 1, op_id="k"))
+        rendered = str(caught.value) + repr(caught.value)
+        assert "127.0.0.1" not in rendered and "27017" not in rendered
+        landed = await store.load("a1")
+        frames = await store.history("a1")
+        record = await store.get_op_record("a1", "k", NOW)
+        assert (landed is None, frames == [], record is None) in {(True, True, True), (False, False, False)}
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_commit_that_lands_but_is_acknowledged_late_is_applied_once():
+    wc_error = {"code": 64, "errmsg": "waiting for replication timed out"}
+    async with mongo_store(timeout_ms=10_000) as store:
+        async with failpoint(["commitTransaction"], mode={"times": 1}, writeConcernError=wc_error):
+            await store.commit(_commit(None, 1, op_id="k"))
+        assert (await store.load("a1")).version == 1
+        assert [f.version for f in await store.history("a1")] == [1]
+        assert (await store.get_op_record("a1", "k", NOW)).op_id == "k"
+
+
+class _Pausing(MongoStore):
+    """Writes everything of a commit, then waits forever inside the transaction, as a stalled commit would."""
+
+    reached: asyncio.Event
+
+    async def _commit(self, session, c):
+        await super()._commit(session, c)
+        self.reached.set()
+        await asyncio.Event().wait()
+
+
+async def _open_transactions() -> int:
+    client = AsyncMongoClient(URI, serverSelectionTimeoutMS=10000)
+    try:
+        status = await client.admin.command("serverStatus")
+        return status["transactions"]["currentOpen"]
+    finally:
+        await client.close()
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_cancelling_a_commit_mid_transaction_aborts_it_and_frees_the_aggregate():
+    database = fresh_database()
+    async with mongo_store(database) as seed, mongo_store(database, store_class=_Pausing) as stalled:
+        await seed.commit(_commit(None, 1))
+        open_before = await _open_transactions()
+        stalled.reached = asyncio.Event()
+        task = asyncio.create_task(stalled.commit(_commit(1, 2, op_id="c")))
+        await asyncio.wait_for(stalled.reached.wait(), 20)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Nothing of the cancelled commit is visible, and no open transaction still holds the aggregate: the same
+        # write goes through at once (a leaked transaction would make it conflict until the deadline).
+        assert await _open_transactions() == open_before  # the server holds no transaction of the cancelled commit
+        assert (await seed.load("a1")).version == 1
+        assert await seed.get_op_record("a1", "c", NOW) is None
+        started = time.monotonic()
+        await seed.commit(_commit(1, 2, op_id="c"))
+        assert time.monotonic() - started < 5
+        assert (await seed.load("a1")).version == 2
+        assert [f.version for f in await seed.history("a1")] == [1, 2]
+
+
+def _stages(node):
+    yield node.get("stage")
+    for child in [node["inputStage"]] if "inputStage" in node else node.get("inputStages", []):
+        yield from _stages(child)
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_the_outbox_index_is_in_the_claim_order_so_the_oldest_entries_need_no_sort():
+    async with mongo_store() as store:
+        db = (await store.open())[store._settings.database]
+        explained = await db.command(
+            "explain",
+            {"find": "outbox", "filter": {}, "sort": {"created_at": 1, "_id": 1}, "hint": "outbox_order", "limit": 5},
+            verbosity="queryPlanner",
+        )
+        stages = list(_stages(explained["queryPlanner"]["winningPlan"]))
+        assert "IXSCAN" in stages and "SORT" not in stages
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_claim_scans_a_bounded_window_and_finds_the_rest_once_leases_lapse(monkeypatch):
+    monkeypatch.setattr(mongo_module, "_CLAIM_SCAN_MIN", 3, raising=False)
+    monkeypatch.setattr(mongo_module, "_CLAIM_SCAN_FACTOR", 1, raising=False)
+    async with mongo_store() as store:
+        commit = _commit(None, 1)
+        commit.outbox = [_entry(f"e{i}", i) for i in range(6)]
+        await store.commit(commit)
+        assert [e.id for e in await store.claim_outbox(NOW, limit=3)] == ["e0", "e1", "e2"]
+        # The three oldest are leased, so the window of 3 holds nothing ready: the claim ends rather than reading
+        # on through a long run of leased entries.
+        assert await store.claim_outbox(NOW, limit=3) == []
+        later = NOW + timedelta(minutes=6)
+        assert [e.id for e in await store.claim_outbox(later, limit=3)] == ["e0", "e1", "e2"]
+
+
+_FIRST_RELEASE_INDEXES = {
+    "aggregates": [],
+    "frames": [
+        ([("aggregate_id", 1), ("version", 1), ("seq", 1)], True, "frames_position"),
+        ([("aggregate_id", 1), ("item_id", 1)], False, "frames_by_item"),
+    ],
+    "op_records": [
+        ([("key", 1), ("op_id", 1)], True, "op_records_key"),
+        ([("expires_at", 1)], False, "op_records_expiry"),
+    ],
+    "outbox": [([("claimed_until", 1), ("created_at", 1)], False, "outbox_ready")],
+}
+
+
+async def _first_release_database(database: str) -> None:
+    """The collections and indexes exactly as the first release's `setup()` made them."""
+    client = AsyncMongoClient(URI, serverSelectionTimeoutMS=10000)
+    try:
+        for name, indexes in _FIRST_RELEASE_INDEXES.items():
+            await client[database].create_collection(name)
+            if indexes:
+                await client[database][name].create_indexes(
+                    [IndexModel(keys, unique=unique, name=index) for keys, unique, index in indexes]
+                )
+    finally:
+        await client.close()
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_database_set_up_by_the_first_release_is_refused_until_setup_adds_the_new_index():
+    async with mongo_store(setup=False) as store:
+        await _first_release_database(store._settings.database)
+        with pytest.raises(MongoNotSetUpError, match="outbox_order"):
+            await store.open()
+        await store.setup()
+        await store.open()
+        await store.commit(_commit(None, 1))
+        assert (await store.load("a1")).version == 1
+
+
+@needs_mongo
+@pytest.mark.mongo
+@pytest.mark.parametrize(
+    ("collection", "name", "keys", "unique"),
+    [
+        ("op_records", "op_records_key", [("key", 1), ("op_id", 1)], False),
+        ("op_records", "op_records_key", [("op_id", 1), ("key", 1)], True),
+        ("frames", "frames_position", [("aggregate_id", 1), ("seq", 1), ("version", 1)], True),
+        ("frames", "frames_position", [("aggregate_id", 1), ("version", 1), ("seq", 1)], False),
+    ],
+    ids=["op-not-unique", "op-other-keys", "frames-other-keys", "frames-not-unique"],
+)
+async def test_open_checks_that_indexes_are_unique_and_keyed_as_required_and_setup_names_the_conflict(
+    collection, name, keys, unique
+):
+    async with mongo_store() as store:
+        col = (await store.open())[store._settings.database][collection]
+        await col.drop_index(name)
+        await col.create_index(keys, unique=unique, name=name)
+        fresh = MongoStore(settings_for(store._settings.database))
+        try:
+            with pytest.raises(MongoNotSetUpError, match=name):
+                await fresh.open()
+            with pytest.raises(MongoIndexConflictError, match=name):
+                await fresh.setup()
+        finally:
+            await fresh.close()
+
+
+class _FirstAggregateReadMisses(MongoStore):
+    """The first read of an aggregate in a commit answers "absent" (a stale read), as if the aggregate had been
+    created between the read and the insert."""
+
+    misses = 1
+
+    async def _col(self, name):
+        col = await super()._col(name)
+        if name != AGGREGATES or not self.misses:
+            return col
+        store = self
+
+        class Stale:
+            def __getattr__(self, attribute):
+                return getattr(col, attribute)
+
+            async def find_one(self, *args, **kwargs):
+                if store.misses:
+                    store.misses -= 1
+                    return None
+                return await col.find_one(*args, **kwargs)
+
+        return Stale()
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_creation_race_that_ends_in_a_duplicate_key_reports_the_real_version():
+    database = fresh_database()
+    async with mongo_store(database) as seed, mongo_store(database, store_class=_FirstAggregateReadMisses) as racer:
+        await seed.commit(_commit(None, 1))
+        await seed.commit(_commit(1, 2))
+        with pytest.raises(VersionConflictError) as caught:
+            await racer.commit(_commit(None, 1))
+        assert caught.value.current_version == 2
+        assert (await seed.load("a1")).version == 2
+
+
+def _need_auth() -> None:
+    assert AUTH_URI and AUTH_ADMIN_URI and AUTH_DATABASE, (
+        "DOMAIN_STATE_REQUIRE_MONGO=1 needs DOMAIN_STATE_TEST_MONGO_AUTH_URI, _AUTH_ADMIN_URI and _AUTH_DATABASE"
+    )
+
+
+needs_auth_server = pytest.mark.skipif(not AUTH_URI and not REQUIRED, reason="DOMAIN_STATE_TEST_MONGO_AUTH_URI not set")
+
+
+@pytest.mark.mongo
+@needs_auth_server
+async def test_a_login_with_readwrite_on_one_database_works_there_and_is_refused_on_another():
+    _need_auth()
+    other_name = fresh_database()
+    own = MongoStore(MongoSettings(uri=AUTH_URI, database=AUTH_DATABASE, timeout_ms=15_000))
+    other = MongoStore(MongoSettings(uri=AUTH_URI, database=other_name, timeout_ms=15_000))
+    admin = AsyncMongoClient(AUTH_ADMIN_URI, serverSelectionTimeoutMS=10_000)
+    login = AsyncMongoClient(AUTH_URI, serverSelectionTimeoutMS=10_000)
+    try:
+        await admin.drop_database(AUTH_DATABASE)
+        # The premise: the server itself refuses this login on the other database.
+        with pytest.raises(OperationFailure) as refused:
+            await login[other_name]["probe"].insert_one({"x": 1})
+        assert refused.value.code == 13
+
+        await own.setup()
+        await own.commit(_commit(None, 1, op_id="k"))
+        assert (await own.load("a1")).version == 1
+        assert (await own.get_op_record("a1", "k", NOW)).op_id == "k"
+        assert [f.version for f in await own.history("a1")] == [1]
+
+        for call in (other.open(), other.setup(), other.load("a1")):
+            with pytest.raises(MongoAuthorizationError) as caught:
+                await call
+            assert SECRET not in str(caught.value) and "ci_app" not in str(caught.value) + repr(caught.value)
+        assert other_name not in await admin.list_database_names()
+    finally:
+        await own.close()
+        await other.close()
+        await login.close()
+        await admin.drop_database(AUTH_DATABASE)
+        await admin.close()
+
+
+@pytest.mark.mongo
+@needs_auth_server
+async def test_wrong_credentials_are_a_named_error_that_does_not_echo_either_password():
+    _need_auth()
+    parts = urlsplit(AUTH_URI)
+    wrong = secrets.token_hex(8)
+    bad = AUTH_URI.replace(f":{parts.password}@", f":{wrong}@")
+    assert bad != AUTH_URI
+    store = MongoStore(MongoSettings(uri=bad, database=AUTH_DATABASE, timeout_ms=15_000))
+    try:
+        with pytest.raises(MongoAuthorizationError) as caught:
+            await store.open()
+    finally:
+        await store.close()
+    rendered = str(caught.value) + repr(caught.value)
+    assert wrong not in rendered and parts.password not in rendered and "ci_app" not in rendered

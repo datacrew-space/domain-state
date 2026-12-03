@@ -14,6 +14,19 @@
 - Starting a turn checks access before it validates the body, so a caller who may not see the aggregate gets 404 for any body
   (it was 422 for a malformed one). `StartTurnRequest` accepts and ignores an optional `base_version`.
 
+### Fixed
+
+- `MongoStore` hardening from the review of #61 (#62): majority writes and primary reads whatever the URI says; driver
+  errors after `open()` are named (`MongoConnectionError`, `MongoAuthorizationError`, `MongoOperationError`, and
+  `MongoCommitUnknownError` when a commit may have landed) and carry no host or port; a malformed URI is
+  `MongoConfigurationError`; `open()` checks that indexes are unique and keyed as required, and `setup()` raises
+  `MongoIndexConflictError` for a clashing index instead of reporting a connection error; a lost creation race
+  reports the aggregate's real version; `claim_outbox` walks an index in claim order over a bounded window;
+  `MongoSettings.max_pool_size` (default 10, env `DOMAIN_STATE_MONGO_MAX_POOL_SIZE`) bounds the pool.
+  **Upgrade:** the outbox index is now `outbox_order` (`created_at`, `_id`) in place of `outbox_ready`. A database
+  set up by the first release is refused by `open()` (`MongoNotSetUpError`) until you run `MongoStore.setup()`
+  once; the old `outbox_ready` index is left alone and can be dropped.
+
 ### Added
 
 - `MongoStore` and `MongoSettings` (`domain_state.stores.mongo`, extra `domain-state[mongo]`): `Store` and `OutboxStore` on MongoDB via pymongo's `AsyncMongoClient`, one transaction per commit, a named refusal of servers without transactions, explicit `setup()` for the unique indexes, a deadline on every call, and connection details kept out of logs and errors. See docs/design.md, "Mongo store decisions" (#60).
