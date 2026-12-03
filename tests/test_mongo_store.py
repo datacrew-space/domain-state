@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from pydantic import ValidationError
-from pymongo import AsyncMongoClient, IndexModel, ReadPreference
+from pymongo import AsyncMongoClient, IndexModel, ReadPreference, client_session_shared
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import OperationFailure
 
@@ -524,10 +524,18 @@ CALLS = {
 }
 
 
+@pytest.fixture
+def short_transaction_retry(monkeypatch):
+    """`with_transaction` keeps retrying a labelled transient error for 120 s whatever `timeout_ms` says, so a
+    test that holds a failure on every attempt would wait the whole window. Two seconds proves the same mapping
+    (the error that ends the retries is the one under test) without the wait."""
+    monkeypatch.setattr(client_session_shared, "_WITH_TRANSACTION_RETRY_TIME_LIMIT", 2)
+
+
 @needs_mongo
 @pytest.mark.mongo
 @pytest.mark.parametrize("name", CALLS)
-async def test_a_connection_that_drops_after_open_is_a_named_error_without_host_or_port(name):
+async def test_a_connection_that_drops_after_open_is_a_named_error_without_host_or_port(name, short_transaction_retry):
     async with mongo_store(timeout_ms=3000) as store:
         await store.commit(_commit(None, 1))
         async with failpoint(["find", "insert", "update", "delete"], closeConnection=True):
@@ -554,7 +562,7 @@ async def test_a_refusal_by_the_server_after_open_is_a_named_error_with_its_code
 
 @needs_mongo
 @pytest.mark.mongo
-async def test_a_commit_whose_result_is_unknown_says_so_and_leaves_all_or_nothing():
+async def test_a_commit_whose_result_is_unknown_says_so_and_leaves_all_or_nothing(short_transaction_retry):
     async with mongo_store(timeout_ms=2500) as store:
         async with failpoint(["commitTransaction"], closeConnection=True):
             with pytest.raises(MongoCommitUnknownError) as caught:
