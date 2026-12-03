@@ -865,3 +865,20 @@ async def test_listing_refuses_a_filter_that_is_not_a_plain_string():
             await store.list_owned({"$ne": None}, ["thing"], limit=10)  # type: ignore[arg-type]
         with pytest.raises(InvalidStoreKeyError):
             await store.list_owned("u1", [{"$ne": None}], limit=10)  # type: ignore[list-item]
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_later_commit_leaves_the_aggregate_document_with_exactly_the_same_fields():
+    """`$set` must not leave a field behind or drop one: the document keeps owner and created_at and gains nothing."""
+    async with mongo_store() as store:
+        await store.commit(_listed_commit("a", "u1", 1))
+        col = (await store.open())[store._settings.database]["aggregates"]
+        before = await col.find_one({"_id": "a"})
+        await store.commit(_listed_commit("a", None, 9, expected=1, version=2))
+        after = await col.find_one({"_id": "a"})
+        assert set(after) == set(before)
+        assert (after["owner_id"], after["created_at"]) == ("u1", before["created_at"])
+        assert after["updated_at"] != before["updated_at"] and after["version"] == 2
+        await store.commit(_listed_commit("a", None, 10, expected=2, version=3).model_copy(update={"at": None}))
+        assert (await col.find_one({"_id": "a"}))["updated_at"] == after["updated_at"]

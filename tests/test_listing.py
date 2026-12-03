@@ -6,11 +6,14 @@ cursor can never reach another caller's rows."""
 
 from __future__ import annotations
 
+import base64
+import json
 import uuid
 from datetime import timedelta
 
 import pytest
 
+from domain_state._listing import _binding
 from domain_state.errors import ListingNotSupportedError, NotListableError, ValidationFailedError
 from domain_state.frames import AggregateCreated
 from domain_state.ops import OpContext
@@ -38,7 +41,7 @@ def grill(every_store, clock) -> DomainService:
 
 async def make(service: DomainService, clock: FakeClock, principal: Principal, title: str, kind="session") -> str:
     clock.advance(minutes=1)
-    data = {"title": title} if kind == "session" else {"text": title}
+    data = {"title": title} if kind == "session" else {"body": title} if kind == "report" else {"text": title}
     return (await service.create(kind, data, ctx(principal))).aggregate_id
 
 
@@ -212,10 +215,29 @@ async def test_a_database_made_before_listing_appears_after_the_documented_backf
     )  # fmt: skip
     assert (await grill.list_own("session", OWNER)).items == []
     report = await grill.backfill_listing()
-    assert (report.updated, report.skipped) == (1, [])
+    assert (report.updated, report.skipped) == (1, 0)
     (row,) = (await grill.list_own("session", OWNER)).items
     assert (row.id, row.created_at, row.updated_at, row.summary["title"]) == ("legacy", created_at, created_at, "Old")
     assert (await grill.list_own("session", EDITOR)).items == []
+
+
+async def test_a_row_whose_summary_cannot_be_built_is_listed_without_one_and_the_rest_still_list(grill, clock):
+    fine = await make(grill, clock, OWNER, "fine", kind="report")
+    huge = await make(grill, clock, OWNER, "x" * 3000, kind="report")
+    rows = {r.id: r for r in (await grill.list_own("report", OWNER)).items}
+    assert set(rows) == {fine, huge}
+    assert rows[fine].summary == {"body": "fine"}
+    assert rows[huge].summary is None
+
+
+async def test_a_hand_built_cursor_with_a_date_out_of_range_is_the_documented_validation_error(grill, clock):
+    await make(grill, clock, OWNER, "a")
+    for stamp in ("0001-01-01T00:00:00+23:00", "9999-12-31T23:59:59-23:00", "0001-01-01T00:00:00+00:00"):
+        body = {"t": stamp, "i": "x", "b": _binding(OWNER.actor_id, "session")}
+        cursor = base64.urlsafe_b64encode(json.dumps(body).encode()).decode().rstrip("=")
+        with pytest.raises(ValidationFailedError) as err:
+            await grill.list_own("session", OWNER, cursor=cursor)
+        assert err.value.field == "cursor"
 
 
 class PlainStore:

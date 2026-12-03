@@ -95,3 +95,11 @@ async def test_building_the_router_over_a_store_without_listing_fails_early(cloc
     service = DomainService(listing_domain.domain, PlainStore(InMemoryStore()), AllowAllAuthorizer(), clock=clock)
     with pytest.raises(ListingNotSupportedError):
         build_router(listing_domain.domain, service, lambda: None)
+
+
+async def test_a_row_whose_summary_cannot_be_built_comes_back_with_a_null_summary_not_a_500(ghttp, clock):
+    await create(ghttp, "owner", "report", {"body": "fine"}, clock)
+    await create(ghttp, "owner", "report", {"body": "x" * 3000}, clock)
+    resp = await ghttp.get("/reports", headers=as_("owner"))
+    assert resp.status_code == 200, resp.text
+    assert [r["summary"] for r in resp.json()["items"]] == [None, {"body": "fine"}]

@@ -32,6 +32,10 @@ class Note(Aggregate):
     body: str = ""
 
 
+class Report(Aggregate):
+    body: str = ""
+
+
 class SessionRow(BaseModel):
     title: str
     status: str
@@ -47,3 +51,6 @@ sessions.listable(
     summary_model=SessionRow,
 )
 notes.listable()
+# A summary that overflows the 2 KiB cap when the body is long: one such row must not break the whole list.
+reports = domain.aggregate(Report, name="report", path="reports")
+reports.listable(summary=lambda state: {"body": state["body"]})

@@ -154,7 +154,7 @@ async def test_a_schema_made_before_listing_opens_keeps_its_rows_and_gains_the_c
         assert (await store.load("old")).state == {"id": "old"}
         await store.commit(_listed_commit("fresh", "u1", 1))
         assert [r.id for r in await store.list_owned("u1", ["thing"], limit=10)] == ["fresh"]
-        assert (await store.backfill_listing()).skipped == ["old"]
+        assert (await store.backfill_listing()).skipped_sample == ["old"]
         pool = await store.open()
         indexes = {
             r["indexname"] for r in await pool.fetch("SELECT indexname FROM pg_indexes WHERE schemaname = $1", schema)

@@ -103,7 +103,7 @@ async def test_a_file_made_before_listing_opens_keeps_its_rows_and_lists_them_af
         assert await store.list_owned("u1", ["thing"], limit=10) == []
         await store.commit(_listed_commit("fresh", "u1", 1))
         assert [r.id for r in await store.list_owned("u1", ["thing"], limit=10)] == ["fresh"]
-        assert (await store.backfill_listing()).skipped == ["old"]  # no creation frame was ever written for it
+        assert (await store.backfill_listing()).skipped_sample == ["old"]  # no creation frame was ever written for it
     finally:
         store.close()
     reopened = SqliteStore(db_path)  # opening twice is harmless

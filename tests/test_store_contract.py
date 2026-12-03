@@ -21,6 +21,7 @@ from domain_state.ports import (
     OutboxStore,
     Store,
 )
+from domain_state.stores._listing import BACKFILL_BATCH, SKIPPED_SAMPLE
 from domain_state.stores.memory import InMemoryStore
 from domain_state.stores.sqlite import SqliteStore
 from domain_state.types import ActorKind, ActorRef
@@ -372,7 +373,8 @@ async def test_backfill_gives_pre_listing_rows_an_owner_from_their_creation_fram
     assert await store.list_owned("u1", ["thing"], limit=10) == []
     report = await store.backfill_listing()
     assert report.updated == 1
-    assert sorted(report.skipped) == ["gone", "robot"]
+    assert report.skipped == 2
+    assert sorted(report.skipped_sample) == ["gone", "robot"]
     (row,) = await store.list_owned("u1", ["thing"], limit=10)
     assert (row.id, row.created_at, row.updated_at) == ("old", _at(1), _at(1))
     again = await store.backfill_listing()
@@ -396,3 +398,50 @@ async def test_backfill_leaves_an_owned_row_alone(store):
     assert report.updated == 0
     (row,) = await store.list_owned("u1", ["thing"], limit=10)
     assert (row.created_at, row.updated_at) == (_at(1), _at(2))
+
+
+async def test_a_commit_with_no_time_leaves_updated_at_where_it_was(store):
+    await store.commit(_listed_commit("a", "u1", 3))
+    await store.commit(_listed_commit("a", None, 9, expected=1, version=2).model_copy(update={"at": None}))
+    (row,) = await store.list_owned("u1", ["thing"], limit=10)
+    assert (row.version, row.created_at, row.updated_at) == (2, _at(3), _at(3))
+
+
+async def test_a_pre_listing_row_written_after_the_upgrade_is_backfilled_without_moving_updated_at(store):
+    """Written by an upgraded writer that did not know the owner: owner unset, `updated_at` set. Backfill gives it
+    the owner and `created_at` from its creation frame and leaves the later `updated_at` alone."""
+    human = ActorRef(actor_id="u1", actor_kind=ActorKind.human, role="owner")
+    await store.commit(
+        _listed_commit("a", None, 5).model_copy(update={"frames": [_created_frame("a", human, 1)]}),
+    )
+    assert await store.list_owned("u1", ["thing"], limit=10) == []
+    report = await store.backfill_listing()
+    assert (report.updated, report.skipped) == (1, 0)
+    (row,) = await store.list_owned("u1", ["thing"], limit=10)
+    assert (row.created_at, row.updated_at) == (_at(1), _at(5))
+
+
+async def test_backfill_walks_every_batch_and_a_rerun_does_not_look_at_unplaceable_rows_again(store):
+    human = ActorRef(actor_id="u1", actor_kind=ActorKind.human, role="owner")
+    agent = ActorRef(actor_id="agent-1", actor_kind=ActorKind.agent, role="agent:author")
+    total = BACKFILL_BATCH + 7
+    for n in range(total):
+        who = human if n % 10 else agent
+        await store.commit(
+            _listed_commit(f"r{n:04d}", None, 1).model_copy(update={"frames": [_created_frame(f"r{n:04d}", who, 1)]})
+        )
+    placeable = sum(1 for n in range(total) if n % 10)
+    report = await store.backfill_listing()
+    assert (report.updated, report.skipped) == (placeable, total - placeable)
+    assert len(report.skipped_sample) == min(report.skipped, SKIPPED_SAMPLE)
+    assert set(report.skipped_sample) <= {f"r{n:04d}" for n in range(total) if n % 10 == 0}
+    again = await store.backfill_listing()
+    assert (again.updated, again.skipped, again.skipped_sample) == (0, 0, [])
+    rows, after = [], None
+    while True:
+        page = await store.list_owned("u1", ["thing"], limit=200, after=after)
+        rows += page
+        if len(page) < 200:
+            break
+        after = ListPosition(updated_at=page[-1].updated_at, id=page[-1].id)
+    assert len(rows) == placeable
