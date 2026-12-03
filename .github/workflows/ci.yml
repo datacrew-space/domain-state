@@ -210,13 +210,13 @@ jobs:
         run: |
           pip install "pymongo==4.13.0"
           python -c "import pymongo; assert pymongo.version == '4.13.0', pymongo.version"
-          out=$(pytest tests -m mongo -rs -q --durations=15 2>&1) || { echo "$out"; exit 1; }
-          echo "$out" | tail -25
-          if echo "$out" | grep -qE "SKIPPED|skipped"; then
+          # Streamed (not captured) and bounded, so a hang shows which test it is in.
+          timeout 420 pytest tests -m mongo -rs -v --durations=15 2>&1 | tee "$RUNNER_TEMP/floor.log"
+          if grep -qE "SKIPPED|skipped" "$RUNNER_TEMP/floor.log"; then
               echo "::error::Mongo tests were skipped; the database is not reachable"
               exit 1
           fi
-          if ! echo "$out" | grep -qE "[0-9]+ passed"; then
+          if ! grep -qE "[0-9]+ passed" "$RUNNER_TEMP/floor.log"; then
               echo "::error::no Mongo test passed"
               exit 1
           fi
