@@ -32,20 +32,34 @@ permissions:
   contents: read
 
 jobs:
-  python:
-    uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@2e9a4b38f8898869f069320f338199cbe8bff567
+  # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
+  # GitHub-hosted. See ci-workflows docs/select-runner.md. It is the only place CI_RUNS_ON is read.
+  runner:
+    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    permissions:
+      contents: read
     with:
-      # GitHub-hosted runners by default. If your account cannot use them (for example billing is
-      # blocked), set the repository variable CI_RUNS_ON to a JSON label such as '["self-hosted","linux"]'.
-      runs-on: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
+      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      trusted-runs-on: ${{ vars.CI_RUNS_ON }}
+      trusted-actors: '["jaewilson07","alix-at-dc"]'
+
+  python:
+    needs: runner
+    uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    with:
+      # The `runner` job's answer (a JSON string), as the shared workflow's input expects.
+      runs-on: ${{ needs.runner.outputs.runs-on }}
       # working-directory: path/to/uv-project   # when pyproject.toml is not at the repository root
-      tooling-ref: 2e9a4b38f8898869f069320f338199cbe8bff567
+      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
       python-version: "3.13"
       # The Postgres-backed suite runs in the local `test` job below, not in the shared one.
       run-test: false
 
   test:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    needs: runner
+    # Hosted ubuntu-latest is now 26.04, which the MongoDB step below has no pinned tarball for, so hosted runs
+    # use 24.04. Lift this once a pinned tarball for a newer Ubuntu is added to that step.
+    runs-on: ${{ needs.runner.outputs.runs-on == '"ubuntu-latest"' && 'ubuntu-24.04' || fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 20
 
     env:
@@ -155,7 +169,8 @@ jobs:
   # private index. SOURCE_DATE_EPOCH pins the zip timestamps, so a re-run of the same commit gives the
   # same bytes.
   wheel:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 10
 
     steps:
@@ -196,24 +211,39 @@ jobs:
 
   # The single required status check. It lives in the caller, not in the reusable workflow, so the
   # check name stays `ci-ok`. `if: always()` runs it even when a needed job failed, where a skipped
-  # gate would count as a pass for branch protection. A job skipped on purpose does not fail it.
+  # gate would count as a pass for branch protection. It needs the selector and fails unless the selector
+  # succeeded: a failed selector skips every job after it, and a skipped job is a failure here too (no job
+  # in this workflow is skipped on purpose). It runs on a hosted machine so it starts whatever the selector
+  # answers.
   ci-ok:
     name: ci-ok
     needs:
+      - runner
       - python
       - test
       - wheel
     if: always()
-    # The gate must run wherever the other jobs run, or it never starts and blocks every PR.
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # No hand-kept list: this reads every job in `needs`, so a job you add there is gated automatically.
-      # `failure` and `cancelled` fail the gate; `skipped` (a job skipped on purpose) does not.
-      - name: Fail if any needed job failed or was cancelled
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+      - name: Fail unless the selector succeeded and every job succeeded
         env:
-          NEEDS: ${{ toJSON(needs) }}
+          RUNNER_RESULT: ${{ needs.runner.result }}
+          RESULTS: |
+            python=${{ needs.python.result }}
+            test=${{ needs.test.result }}
+            wheel=${{ needs.wheel.result }}
         run: |
-          echo "::error::A needed job did not pass. Results: $NEEDS"
-          exit 1
+          if [ "$RUNNER_RESULT" != "success" ]; then
+            echo "::error::Runner selection did not succeed (${RUNNER_RESULT})"
+            exit 1
+          fi
+          failed=""
+          while IFS='=' read -r job result; do
+            case "$result" in failure|cancelled|skipped) failed="$failed $job($result)" ;; esac
+          done <<<"$RESULTS"
+          if [ -n "$failed" ]; then
+            echo "::error::Not green:${failed}"
+            exit 1
+          fi
+          echo "All needed jobs passed."
