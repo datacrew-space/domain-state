@@ -12,10 +12,11 @@ dependencies = [
 [project.optional-dependencies]
 fastapi = ["fastapi>=0.136.0", "httpx>=0.27.0"]
 postgres = ["asyncpg>=0.30.0"]
+mongo = ["pymongo>=4.13,<5"]
 mdrag = ["httpx>=0.27.0"]
 agent-kit = ["fastapi>=0.136.0", "httpx>=0.27.0"]
 dev = [
-    "domain-state[fastapi,postgres,mdrag,agent-kit]",
+    "domain-state[fastapi,postgres,mongo,mdrag,agent-kit]",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "uvicorn>=0.30",
@@ -30,7 +31,7 @@ openai_compatible = "agent_kit.plugins.openai_compatible:build"
 
 [dependency-groups]
 dev = [
-    "domain-state[fastapi,postgres,mdrag,agent-kit]",
+    "domain-state[fastapi,postgres,mongo,mdrag,agent-kit]",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.15.20",
@@ -51,5 +52,6 @@ pythonpath = ["."]
 markers = [
     "unit: fast, no network/filesystem dependency",
     "postgres: needs a reachable Postgres (DOMAIN_STATE_TEST_POSTGRES_DSN); skipped otherwise",
+    "mongo: needs a reachable MongoDB replica set (DOMAIN_STATE_TEST_MONGO_URI); skipped otherwise, fails when DOMAIN_STATE_REQUIRE_MONGO=1",
     "live: runs the apps on a real uvicorn server over loopback sockets; part of the normal test job",
 ]
