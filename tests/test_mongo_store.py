@@ -598,12 +598,22 @@ class _Pausing(MongoStore):
         await asyncio.Event().wait()
 
 
+async def _open_transactions() -> int:
+    client = AsyncMongoClient(URI, serverSelectionTimeoutMS=10000)
+    try:
+        status = await client.admin.command("serverStatus")
+        return status["transactions"]["currentOpen"]
+    finally:
+        await client.close()
+
+
 @needs_mongo
 @pytest.mark.mongo
 async def test_cancelling_a_commit_mid_transaction_aborts_it_and_frees_the_aggregate():
     database = fresh_database()
     async with mongo_store(database) as seed, mongo_store(database, store_class=_Pausing) as stalled:
         await seed.commit(_commit(None, 1))
+        open_before = await _open_transactions()
         stalled.reached = asyncio.Event()
         task = asyncio.create_task(stalled.commit(_commit(1, 2, op_id="c")))
         await asyncio.wait_for(stalled.reached.wait(), 20)
@@ -612,6 +622,7 @@ async def test_cancelling_a_commit_mid_transaction_aborts_it_and_frees_the_aggre
             await task
         # Nothing of the cancelled commit is visible, and no open transaction still holds the aggregate: the same
         # write goes through at once (a leaked transaction would make it conflict until the deadline).
+        assert await _open_transactions() == open_before  # the server holds no transaction of the cancelled commit
         assert (await seed.load("a1")).version == 1
         assert await seed.get_op_record("a1", "c", NOW) is None
         started = time.monotonic()
