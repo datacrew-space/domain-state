@@ -233,3 +233,25 @@ def test_drift_offered_fields_are_exactly_the_ones_the_model_lets_the_role_write
     immutable = {n for n in creatable if spec_of(Note.model_fields[n]).field_class is FieldClass.immutable}
     assert create == permitted(creatable) | immutable
     assert patch == permitted(writable_field_names(Note))
+
+
+def _own_type(target: dict[str, Any]) -> str | None:
+    if "type" in target:
+        return target["type"]
+    return "object" if "properties" in target else None
+
+
+@pytest.mark.parametrize("role", ["owner", "editor", AGENT_ROLE])
+def test_a_top_level_ref_argument_states_the_type_of_what_it_points_at(spec, role):
+    """Without a type beside the `$ref`, some models send an object argument as a JSON string (issue #76)."""
+    seen_object = False
+    for derived in derive_tools(spec, role, domain):
+        definition = derived.definition
+        for argument, schema in definition.parameters["properties"].items():
+            ref = schema.get("$ref")
+            if ref is None:
+                continue
+            expected = _own_type(defs_of(definition)[ref.rsplit("/", 1)[-1]])
+            assert schema.get("type") == expected, f"{definition.name}.{argument}"
+            seen_object = seen_object or expected == "object"
+    assert seen_object
