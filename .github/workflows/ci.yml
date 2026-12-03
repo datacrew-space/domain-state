@@ -204,12 +204,13 @@ jobs:
               exit 1
           fi
 
-      # The floor in pyproject.toml (`pymongo>=4.13`) is only a promise if the Mongo cases pass on it. Keep this
-      # version equal to that floor.
+      # The floor in pyproject.toml (`pymongo>=4.17`) is only a promise if the Mongo cases pass on it. Keep this
+      # version equal to that floor. It is 4.17 because `with_transaction` honours `pymongo.timeout` from 4.17.0;
+      # on 4.13 to 4.16 it re-runs a failing commit for 120 s whatever the deadline (the floor run hung there).
       - name: Mongo cases on the declared pymongo floor
         run: |
-          pip install "pymongo==4.13.0"
-          python -c "import pymongo; assert pymongo.version == '4.13.0', pymongo.version"
+          pip install "pymongo==4.17.0"
+          python -c "import pymongo; assert pymongo.version == '4.17.0', pymongo.version"
           # Streamed (not captured) and bounded, so a hang shows which test it is in.
           timeout 420 pytest tests -m mongo -rs -v --durations=15 2>&1 | tee "$RUNNER_TEMP/floor.log"
           if grep -qE "SKIPPED|skipped" "$RUNNER_TEMP/floor.log"; then
