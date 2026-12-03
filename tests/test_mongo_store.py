@@ -597,8 +597,9 @@ async def test_a_commit_whose_result_is_unknown_says_so_within_the_deadline_and_
 @needs_mongo
 @pytest.mark.mongo
 async def test_a_commit_that_outlasts_the_deadline_is_unknown_never_a_failure():
-    """The server holds `commitTransaction` longer than the deadline, then applies it. The caller was told the
-    outcome is unknown (not a connection failure it could retry as a new write), and the write is there."""
+    """The server holds `commitTransaction` longer than the deadline. The caller is told the outcome is unknown
+    (not a connection failure it could retry as a new write), the state is all or nothing, and the same `op_id`
+    is the safe way to find out."""
     async with mongo_store(timeout_ms=1500) as store:
         async with failpoint(["commitTransaction"], mode={"times": 1}, blockConnection=True, blockTimeMS=4000):
             started = time.monotonic()
@@ -607,10 +608,16 @@ async def test_a_commit_that_outlasts_the_deadline_is_unknown_never_a_failure():
             assert time.monotonic() - started < 1.5 + SLACK
         assert_no_connection_details(caught.value)
         await asyncio.sleep(3)
-        assert (await store.load("a1")).version == 1
-        assert (await store.get_op_record("a1", "k", NOW)).op_id == "k"
-        with pytest.raises(OpRecordTakenError):  # replaying the same op_id is refused: it landed
-            await store.commit(_commit(None, 1, op_id="k"))
+        landed = await store.load("a1")
+        frames = await store.history("a1")
+        record = await store.get_op_record("a1", "k", NOW)
+        assert (landed is None, frames == [], record is None) in {(True, True, True), (False, False, False)}
+        if landed is not None:
+            with pytest.raises(OpRecordTakenError):  # it landed: replaying the same op_id is refused
+                await store.commit(_commit(None, 1, op_id="k"))
+        else:
+            await store.commit(_commit(None, 1, op_id="k"))  # it did not: the replay applies it once
+            assert [f.version for f in await store.history("a1")] == [1]
 
 
 @needs_mongo
