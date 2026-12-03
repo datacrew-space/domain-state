@@ -211,7 +211,21 @@ def _definitions(properties: Mapping[str, Any], components: Mapping[str, Any]) -
         _rewrite_refs(schema)
     for schema in properties.values():
         _rewrite_refs(schema)
+        _state_type_beside_ref(schema, found)
     return {name: found[name] for name in sorted(found)}
+
+
+def _state_type_beside_ref(schema: dict[str, Any], found: Mapping[str, Any]) -> None:
+    """Put the referenced schema's own type beside a bare top-level `$ref`: some models send an object argument
+    as a JSON string when only the `$ref` describes it. A target with no stated type and no properties gets none."""
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or "type" in schema:
+        return
+    target = found[ref.removeprefix(_DEFS)]
+    if "type" in target:
+        schema["type"] = target["type"]
+    elif "properties" in target:
+        schema["type"] = "object"
 
 
 def _refs(node: Any) -> list[str]:
