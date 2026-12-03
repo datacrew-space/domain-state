@@ -118,6 +118,10 @@ class MongoConnectionError(MongoStoreError):
     name only, because a driver's own message can contain the host and user."""
 
 
+class MongoSetupTimeoutError(MongoStoreError):
+    """`setup()` ran out of time."""
+
+
 class MongoTransactionsUnsupportedError(MongoStoreError):
     """The server is a standalone `mongod` (or older than 4.2): it cannot run the commit transaction. Use a
     replica set (a single-node one is enough) or a sharded cluster."""

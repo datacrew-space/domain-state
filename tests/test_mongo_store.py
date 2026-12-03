@@ -16,9 +16,9 @@ from urllib.parse import urlsplit
 
 import pytest
 from pydantic import ValidationError
-from pymongo import AsyncMongoClient, IndexModel, ReadPreference, client_session_shared
+from pymongo import AsyncMongoClient, IndexModel, ReadPreference
 from pymongo.asynchronous.client_session import AsyncClientSession
-from pymongo.errors import OperationFailure
+from pymongo.errors import AutoReconnect, DocumentTooLarge, NetworkTimeout, OperationFailure
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import ItemCreated
@@ -37,6 +37,7 @@ from domain_state.stores.mongo import (
     MongoNotSetUpError,
     MongoOperationError,
     MongoSettings,
+    MongoSetupTimeoutError,
     MongoStore,
     MongoTransactionsUnsupportedError,
 )
@@ -59,6 +60,21 @@ from tests.test_store_contract import ACTOR, NOW, _commit, _create_with_record, 
 
 SECRET = "not-a-real-password"  # pragma: allowlist secret
 UNREACHABLE = f"mongodb://svc-user:{SECRET}@127.0.0.1:1/?directConnection=true"
+LEAKY = f"svc-user:{SECRET}@127.0.0.1:27017: connection closed"
+
+
+def assert_no_driver_trace(error: BaseException) -> None:
+    """The error holds no other exception, as cause or as context, so no host, port or credential can come out
+    of its chain. (`raise ... from None` alone leaves the driver error in `__context__`.)"""
+    assert error.__cause__ is None, "has a __cause__"
+    assert error.__context__ is None, "has a __context__"
+
+
+def assert_no_connection_details(error: BaseException) -> None:
+    rendered = str(error) + repr(error)
+    for needle in (SECRET, "svc-user", "127.0.0.1", "27017"):
+        assert needle not in rendered
+    assert_no_driver_trace(error)
 
 
 # --- no server needed ------------------------------------------------------------------------------------
@@ -100,7 +116,7 @@ async def test_an_unreachable_server_gives_a_named_error_within_the_deadline_wit
     # never the credentials; this module logs nothing.
     assert SECRET not in caplog.text and "svc-user" not in caplog.text
     assert not [r for r in caplog.records if r.name.startswith("domain_state")]
-    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert_no_driver_trace(caught.value)
 
 
 async def test_identifiers_that_are_not_strings_are_refused_before_any_query():
@@ -468,7 +484,7 @@ async def test_a_malformed_uri_gives_a_named_error_that_does_not_echo_it(uri):
             await getattr(store, method)()
         rendered = str(caught.value) + repr(caught.value)
         assert SECRET not in rendered and "svc-user" not in rendered
-        assert caught.value.__cause__ is None and caught.value.__suppress_context__
+        assert_no_driver_trace(caught.value)
 
 
 def test_the_pool_size_has_a_modest_default_and_is_read_from_the_environment():
@@ -524,27 +540,161 @@ CALLS = {
 }
 
 
-@pytest.fixture
-def short_transaction_retry(monkeypatch):
-    """`with_transaction` keeps retrying a labelled transient error for 120 s whatever `timeout_ms` says, so a
-    test that holds a failure on every attempt would wait the whole window. Two seconds proves the same mapping
-    (the error that ends the retries is the one under test) without the wait."""
-    monkeypatch.setattr(client_session_shared, "_WITH_TRANSACTION_RETRY_TIME_LIMIT", 2)
+SLACK = 2.5
+"""Seconds a call may take beyond `timeout_ms`: one round trip to a local server, pymongo's retry backoff
+(at most 0.5 s) and the scheduler."""
 
 
 @needs_mongo
 @pytest.mark.mongo
 @pytest.mark.parametrize("name", CALLS)
-async def test_a_connection_that_drops_after_open_is_a_named_error_without_host_or_port(name, short_transaction_retry):
+async def test_a_connection_that_drops_after_open_is_a_named_error_within_the_deadline(name):
     async with mongo_store(timeout_ms=3000) as store:
         await store.commit(_commit(None, 1))
         async with failpoint(["find", "insert", "update", "delete"], closeConnection=True):
+            started = time.monotonic()
             with pytest.raises(MongoConnectionError) as caught:
                 await CALLS[name](store)
-        rendered = str(caught.value) + repr(caught.value)
-        assert "127.0.0.1" not in rendered and "27017" not in rendered
-        assert caught.value.__cause__ is None and caught.value.__suppress_context__
+            assert time.monotonic() - started < 3 + SLACK
+        assert_no_connection_details(caught.value)
         assert (await store.load("a1")).version == 1  # the store recovers once the server answers again
+
+
+@needs_mongo
+@pytest.mark.mongo
+@pytest.mark.parametrize("name", ["commit", "read_frames", "claim_outbox"])
+async def test_a_transaction_that_keeps_failing_transiently_stops_at_the_deadline_not_after_120_seconds(name):
+    """The driver re-runs a transaction for as long as the server labels the failure transient, for 120 s unless
+    the caller's deadline ends it first (one commit took 69 s in CI with a 2.5 s `timeout_ms`)."""
+    async with mongo_store(timeout_ms=2500) as store:
+        await store.commit(_commit(None, 1))
+        failure = {"errorCode": 112, "errorLabels": ["TransientTransactionError"]}
+        async with failpoint(["find", "insert", "update"], **failure):
+            started = time.monotonic()
+            with pytest.raises(MongoConnectionError) as caught:
+                await CALLS[name](store)
+            assert time.monotonic() - started < 2.5 + SLACK
+        assert_no_connection_details(caught.value)
+        assert (await store.load("a1")).version == 1
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_commit_whose_result_is_unknown_says_so_within_the_deadline_and_leaves_all_or_nothing():
+    async with mongo_store(timeout_ms=2500) as store:
+        async with failpoint(["commitTransaction"], closeConnection=True):
+            started = time.monotonic()
+            with pytest.raises(MongoCommitUnknownError) as caught:
+                await store.commit(_commit(None, 1, op_id="k"))
+            assert time.monotonic() - started < 2.5 + SLACK
+        assert_no_connection_details(caught.value)
+        landed = await store.load("a1")
+        frames = await store.history("a1")
+        record = await store.get_op_record("a1", "k", NOW)
+        assert (landed is None, frames == [], record is None) in {(True, True, True), (False, False, False)}
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_commit_that_outlasts_the_deadline_is_unknown_never_a_failure():
+    """The server holds `commitTransaction` longer than the deadline, then applies it. The caller was told the
+    outcome is unknown (not a connection failure it could retry as a new write), and the write is there."""
+    async with mongo_store(timeout_ms=1500) as store:
+        async with failpoint(["commitTransaction"], mode={"times": 1}, blockConnection=True, blockTimeMS=4000):
+            started = time.monotonic()
+            with pytest.raises(MongoCommitUnknownError) as caught:
+                await store.commit(_commit(None, 1, op_id="k"))
+            assert time.monotonic() - started < 1.5 + SLACK
+        assert_no_connection_details(caught.value)
+        await asyncio.sleep(3)
+        assert (await store.load("a1")).version == 1
+        assert (await store.get_op_record("a1", "k", NOW)).op_id == "k"
+        with pytest.raises(OpRecordTakenError):  # replaying the same op_id is refused: it landed
+            await store.commit(_commit(None, 1, op_id="k"))
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_commit_that_fails_its_write_concern_is_unknown_not_a_failure():
+    wc_error = {"code": 64, "errmsg": "waiting for replication timed out"}
+    async with mongo_store(timeout_ms=2500) as store:
+        async with failpoint(["commitTransaction"], writeConcernError=wc_error):
+            started = time.monotonic()
+            with pytest.raises(MongoCommitUnknownError):
+                await store.commit(_commit(None, 1, op_id="k"))
+            assert time.monotonic() - started < 2.5 + SLACK
+
+
+# --- the driver error never rides along (no server needed) -------------------------------------------------
+
+
+DRIVER_ERRORS = {
+    "connection": (AutoReconnect(LEAKY), MongoConnectionError),
+    "timeout": (NetworkTimeout(LEAKY), MongoConnectionError),
+    "refused": (OperationFailure(LEAKY, code=2), MongoOperationError),
+    "denied": (OperationFailure(LEAKY, code=13), MongoAuthorizationError),
+    "unknown commit": (
+        OperationFailure(LEAKY, code=64, details={"errorLabels": ["UnknownTransactionCommitResult"]}),
+        MongoCommitUnknownError,
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", DRIVER_ERRORS)
+@pytest.mark.parametrize("name", CALLS)
+async def test_a_driver_error_from_any_call_leaves_no_trace_of_itself_on_the_named_error(name, kind, monkeypatch):
+    driver_error, named = DRIVER_ERRORS[kind]
+
+    async def fail(self):
+        raise driver_error
+
+    monkeypatch.setattr(MongoStore, "open", fail)
+    store = MongoStore(MongoSettings(uri=UNREACHABLE, database="d"))
+    with pytest.raises(named) as caught:
+        await CALLS[name](store)
+    assert_no_connection_details(caught.value)
+
+
+@pytest.mark.parametrize("method", ["open", "setup"])
+async def test_startup_errors_leave_no_trace_of_the_driver_error(method):
+    store = MongoStore(MongoSettings(uri=UNREACHABLE, database="d", timeout_ms=700))
+    with pytest.raises(MongoConnectionError) as caught:
+        await getattr(store, method)()
+    assert_no_connection_details(caught.value)
+
+
+async def test_a_too_large_document_error_leaves_no_trace(monkeypatch):
+    async def too_large(self, body):
+        raise DocumentTooLarge(LEAKY)
+
+    monkeypatch.setattr(MongoStore, "_transaction", too_large)
+    store = MongoStore(MongoSettings(uri=UNREACHABLE, database="d"))
+    with pytest.raises(MongoDocumentTooLargeError) as caught:
+        await store.commit(_commit(None, 1))
+    assert_no_connection_details(caught.value)
+
+
+# --- setup on a large collection (no server needed) ---------------------------------------------------------
+
+
+async def test_setup_that_runs_out_of_time_building_an_index_says_so_and_is_not_a_connection_error(monkeypatch):
+    """Building `outbox_order` on a very large outbox can take longer than `timeout_ms`; the build goes on in the
+    server, so the answer is not "the connection failed"."""
+
+    async def hello(client):
+        return {"setName": "rs0", "maxWireVersion": 25}
+
+    async def slow_build(db):
+        raise NetworkTimeout(LEAKY)
+
+    monkeypatch.setattr(MongoStore, "_hello", staticmethod(hello))
+    monkeypatch.setattr(mongo_module, "ensure_indexes", slow_build)
+    store = MongoStore(MongoSettings(uri=UNREACHABLE, database="d"))
+    with pytest.raises(MongoSetupTimeoutError) as caught:
+        await store.setup()
+    assert not isinstance(caught.value, MongoConnectionError)
+    assert "timeout_ms" in str(caught.value)
+    assert_no_connection_details(caught.value)
 
 
 @needs_mongo
@@ -558,21 +708,6 @@ async def test_a_refusal_by_the_server_after_open_is_a_named_error_with_its_code
             with pytest.raises(MongoOperationError, match="code 2") as caught:
                 await store.load("a1")
         assert "127.0.0.1" not in str(caught.value)
-
-
-@needs_mongo
-@pytest.mark.mongo
-async def test_a_commit_whose_result_is_unknown_says_so_and_leaves_all_or_nothing(short_transaction_retry):
-    async with mongo_store(timeout_ms=2500) as store:
-        async with failpoint(["commitTransaction"], closeConnection=True):
-            with pytest.raises(MongoCommitUnknownError) as caught:
-                await store.commit(_commit(None, 1, op_id="k"))
-        rendered = str(caught.value) + repr(caught.value)
-        assert "127.0.0.1" not in rendered and "27017" not in rendered
-        landed = await store.load("a1")
-        frames = await store.history("a1")
-        record = await store.get_op_record("a1", "k", NOW)
-        assert (landed is None, frames == [], record is None) in {(True, True, True), (False, False, False)}
 
 
 @needs_mongo
