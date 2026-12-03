@@ -28,26 +28,41 @@ permissions:
   actions: read
 
 jobs:
+  # Says so on the pull request when the review is switched off (the variable is `false`), so a repo never goes
+  # unreviewed by accident. A warning annotation and a summary line: not a failing check, no checkout, no token,
+  # no secret. Not on `edited`.
+  review-off-notice:
+    if: ${{ vars.CI_CODE_REVIEWER_ENABLED == 'false' && github.event.action != 'edited' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Say that the code reviewer is off
+        run: |
+          echo "::warning title=CI code reviewer is off::This pull request was not reviewed by the CI code reviewer. The owner turns it on by deleting the repository variable CI_CODE_REVIEWER_ENABLED or setting it to anything but false."
+          echo "CI code reviewer is off: the repository variable CI_CODE_REVIEWER_ENABLED is false. Delete it to review pull requests." >> "$GITHUB_STEP_SUMMARY"
+
   # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
   # GitHub-hosted. See ci-workflows docs/select-runner.md. It is the only place CI_RUNS_ON is read.
   # Same `if:` as `review`, so a skipped review does not start a selector.
   runner:
-    if: ${{ vars.CI_CODE_REVIEWER_ENABLED == 'true' && (github.event.action != 'edited' || github.event.changes.base != null) }}
-    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    if: ${{ vars.CI_CODE_REVIEWER_ENABLED != 'false' && (github.event.action != 'edited' || github.event.changes.base != null) }}
+    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
     permissions:
       contents: read
     with:
-      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
       trusted-runs-on: ${{ vars.CI_RUNS_ON }}
       trusted-actors: '["jaewilson07","alix-at-dc"]'
 
   review:
     needs: runner
-    # Opt-in: set the repository variable CI_CODE_REVIEWER_ENABLED=true once the secrets exist.
-    if: ${{ vars.CI_CODE_REVIEWER_ENABLED == 'true' && (github.event.action != 'edited' || github.event.changes.base != null) }}
-    uses: datacrew-space/ci-workflows/.github/workflows/claude-code-review.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    # On by default once this file is merged: set the secrets and variables first (see set-up-ci-flows in
+    # datacrew-space/ci-workflows). The repository variable CI_CODE_REVIEWER_ENABLED=false turns the reviewer off.
+    if: ${{ vars.CI_CODE_REVIEWER_ENABLED != 'false' && (github.event.action != 'edited' || github.event.changes.base != null) }}
+    uses: datacrew-space/ci-workflows/.github/workflows/claude-code-review.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
     with:
-      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
       infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
       infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
       # Other bots that open pull requests or mark them ready. Never `*`.

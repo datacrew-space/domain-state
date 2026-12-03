@@ -39,22 +39,22 @@ jobs:
   # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
   # GitHub-hosted. See ci-workflows docs/select-runner.md. It is the only place CI_RUNS_ON is read.
   runner:
-    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
     permissions:
       contents: read
     with:
-      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
       trusted-runs-on: ${{ vars.CI_RUNS_ON }}
       trusted-actors: '["jaewilson07","alix-at-dc"]'
 
   python:
     needs: runner
-    uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
     with:
       # The `runner` job's answer (a JSON string), as the shared workflow's input expects.
       runs-on: ${{ needs.runner.outputs.runs-on }}
       # working-directory: path/to/uv-project   # when pyproject.toml is not at the repository root
-      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
       python-version: "3.13"
       # The Postgres-backed suite runs in the local `test` job below, not in the shared one.
       run-test: false
@@ -281,9 +281,8 @@ jobs:
   # The single required status check. It lives in the caller, not in the reusable workflow, so the
   # check name stays `ci-ok`. `if: always()` runs it even when a needed job failed, where a skipped
   # gate would count as a pass for branch protection. It needs the selector and fails unless the selector
-  # succeeded: a failed selector skips every job after it, and a skipped job is a failure here too (no job
-  # in this workflow is skipped on purpose). It runs on a hosted machine so it starts whatever the selector
-  # answers.
+  # succeeded: a failed selector skips every job after it. It runs on a hosted machine so it starts whatever
+  # the selector answers.
   ci-ok:
     name: ci-ok
     needs:
@@ -295,24 +294,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail unless the selector succeeded and every job succeeded
+      # No hand-kept list: this reads every job in `needs`, so a job you add there is gated automatically.
+      # The gate fails unless the selector succeeded, and when a needed job failed or was cancelled. No job here
+      # has an `if` or a need other than the selector, so a job can be skipped only when the selector did not
+      # succeed, which the first condition catches.
+      - name: Fail unless the selector succeeded and no needed job failed or was cancelled
+        if: ${{ needs.runner.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         env:
-          RUNNER_RESULT: ${{ needs.runner.result }}
-          RESULTS: |
-            python=${{ needs.python.result }}
-            test=${{ needs.test.result }}
-            wheel=${{ needs.wheel.result }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          if [ "$RUNNER_RESULT" != "success" ]; then
-            echo "::error::Runner selection did not succeed (${RUNNER_RESULT})"
-            exit 1
-          fi
-          failed=""
-          while IFS='=' read -r job result; do
-            case "$result" in failure|cancelled|skipped) failed="$failed $job($result)" ;; esac
-          done <<<"$RESULTS"
-          if [ -n "$failed" ]; then
-            echo "::error::Not green:${failed}"
-            exit 1
-          fi
-          echo "All needed jobs passed."
+          echo "::error::A needed job did not pass. Results: $NEEDS"
+          exit 1
