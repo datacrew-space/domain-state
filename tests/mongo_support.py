@@ -75,8 +75,9 @@ def _settings(database: str, **kwargs):
 @asynccontextmanager
 async def mongo_store(database: str | None = None, *, setup: bool = True, **settings_kwargs) -> AsyncIterator:
     """A set-up `MongoStore` in a fresh database; the database is dropped and the client closed afterwards."""
-    from domain_state.stores.mongo import MongoStore
     from pymongo import AsyncMongoClient
+
+    from domain_state.stores.mongo import MongoStore
 
     database = database or fresh_database()
     store = MongoStore(_settings(database, **settings_kwargs))
