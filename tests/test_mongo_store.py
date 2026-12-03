@@ -13,6 +13,12 @@ import time
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from pydantic import ValidationError
+
+from domain_state.errors import OpRecordTakenError, VersionConflictError
+from domain_state.frames import ItemCreated
+from domain_state.ports import AllowAllAuthorizer, OpRecord, OutboxEntry
+from domain_state.service import DomainService
 from domain_state.stores.mongo import (
     InvalidStoreKeyError,
     MongoConnectionError,
@@ -22,12 +28,6 @@ from domain_state.stores.mongo import (
     MongoStore,
     MongoTransactionsUnsupportedError,
 )
-from pydantic import ValidationError
-
-from domain_state.errors import OpRecordTakenError, VersionConflictError
-from domain_state.frames import ItemCreated
-from domain_state.ports import AllowAllAuthorizer, OpRecord, OutboxEntry
-from domain_state.service import DomainService
 from examples import estimate_domain
 from tests.conftest import OWNER, FakeClock, ctx
 from tests.mongo_support import (
@@ -77,8 +77,12 @@ async def test_an_unreachable_server_gives_a_named_error_within_the_deadline_wit
     with caplog.at_level(0), pytest.raises(MongoConnectionError) as caught:
         await store.load("a1")
     assert time.monotonic() - started < 10
-    shown = str(caught.value) + repr(caught.value) + caplog.text
-    assert SECRET not in shown and "svc-user" not in shown and "127.0.0.1" not in shown
+    in_error = str(caught.value) + repr(caught.value)
+    assert SECRET not in in_error and "svc-user" not in in_error and "127.0.0.1" not in in_error
+    # The driver's own DEBUG loggers (pymongo.*, on only because this test turned them on) name host and port,
+    # never the credentials; this module logs nothing.
+    assert SECRET not in caplog.text and "svc-user" not in caplog.text
+    assert not [r for r in caplog.records if r.name.startswith("domain_state")]
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
 
 

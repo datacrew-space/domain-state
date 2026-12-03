@@ -16,6 +16,7 @@
 
 ### Added
 
+- `MongoStore` and `MongoSettings` (`domain_state.stores.mongo`, extra `domain-state[mongo]`): `Store` and `OutboxStore` on MongoDB via pymongo's `AsyncMongoClient`, one transaction per commit, a named refusal of servers without transactions, explicit `setup()` for the unique indexes, a deadline on every call, and connection details kept out of logs and errors. See docs/design.md, "Mongo store decisions" (#60).
 - `python -m agent_kit.instantiate` (script `agent-kit-new`) and the server template it copies (#48): a domain-state app with an
   agent chosen by configuration, identity behind a port (`APP_AUTH` required: the `local` development issuer, Host-checked, or the optional `dc-auth` extra),
   its own tests and a real-browser turn. See `docs/agent-kit/contract.md` section 10.
