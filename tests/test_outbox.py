@@ -14,15 +14,19 @@ from domain_state.stores.memory import InMemoryStore
 from domain_state.stores.sqlite import SqliteStore
 from examples import estimate_domain
 from tests.conftest import OWNER, ctx
+from tests.mongo_support import MONGO, mongo_store
 from tests.postgres_support import POSTGRES, postgres_store
 
 
-@pytest.fixture(params=["memory", "sqlite", POSTGRES])
+@pytest.fixture(params=["memory", "sqlite", POSTGRES, MONGO])
 async def store(request, tmp_path):
     """Every outbox behaviour holds for each adapter that implements OutboxStore."""
     if request.param == "postgres":
         async with postgres_store() as pg:
             yield pg
+    elif request.param == "mongo":
+        async with mongo_store() as mongo:
+            yield mongo
     elif request.param == "memory":
         yield InMemoryStore()
     else:

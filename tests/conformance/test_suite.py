@@ -12,9 +12,10 @@ import pytest
 from domain_state.testing.conformance import CHECKS, run_conformance
 from examples import estimate_domain
 from tests.conformance.apps import estimate_setup, research_setup
+from tests.mongo_support import MONGO, mongo_store
 from tests.postgres_support import POSTGRES, postgres_store
 
-STORES = ["memory"] + (["sqlite"] if importlib.util.find_spec("domain_state.stores.sqlite") else []) + [POSTGRES]
+STORES = ["memory"] + (["sqlite"] if importlib.util.find_spec("domain_state.stores.sqlite") else []) + [POSTGRES, MONGO]
 SETUPS = {"estimate": estimate_setup, "research": research_setup}
 
 
@@ -24,6 +25,10 @@ async def test_conforming_app_passes_every_applicable_check(domain_name, store_k
     if store_kind == "postgres":
         async with postgres_store() as pg:
             app, profile = SETUPS[domain_name](pg)
+            report = await run_conformance(app, profile)
+    elif store_kind == "mongo":
+        async with mongo_store() as mongo:
+            app, profile = SETUPS[domain_name](mongo)
             report = await run_conformance(app, profile)
     else:
         app, profile = SETUPS[domain_name](store_kind)

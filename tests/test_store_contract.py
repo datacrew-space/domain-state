@@ -16,17 +16,21 @@ from domain_state.ports import Commit, OpRecord, OutboxEntry, OutboxStore, Store
 from domain_state.stores.memory import InMemoryStore
 from domain_state.stores.sqlite import SqliteStore
 from domain_state.types import ActorKind, ActorRef
+from tests.mongo_support import MONGO, mongo_store
 from tests.postgres_support import POSTGRES, postgres_store
 
 NOW = datetime(2026, 9, 26, tzinfo=UTC)
 ACTOR = ActorRef(actor_id="u1", actor_kind=ActorKind.human, role="owner")
 
 
-@pytest.fixture(params=["memory", "sqlite", POSTGRES])
+@pytest.fixture(params=["memory", "sqlite", POSTGRES, MONGO])
 async def store(request, tmp_path):
     if request.param == "postgres":
         async with postgres_store() as pg:
             yield pg
+    elif request.param == "mongo":
+        async with mongo_store() as mongo:
+            yield mongo
     elif request.param == "memory":
         yield InMemoryStore()
     else:
@@ -34,7 +38,7 @@ async def store(request, tmp_path):
 
 
 async def _compact(store, aggregate_id: str, through_version: int) -> None:
-    """`compact` is a sync test hook on the in-process stores and a coroutine on PostgresStore."""
+    """`compact` is a sync test hook on the in-process stores and a coroutine on PostgresStore and MongoStore."""
     done = store.compact(aggregate_id, through_version=through_version)
     if inspect.isawaitable(done):
         await done
