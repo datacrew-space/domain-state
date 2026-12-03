@@ -1,0 +1,508 @@
+"""`Store` and `OutboxStore` on MongoDB via pymongo's `AsyncMongoClient` (the `mongo` extra).
+
+`commit` is one multi-document transaction (`AsyncClientSession.with_transaction`): the op record claim, the CAS
+on the aggregate version, the frame inserts and the outbox inserts land together or not at all (R32, R36). That
+needs a replica set or a sharded cluster, so `open()` refuses a standalone server with
+`MongoTransactionsUnsupportedError`. `with_transaction` retries the callback only for errors MongoDB labels
+`TransientTransactionError` (and a commit labelled `UnknownTransactionCommitResult`); nothing else is retried here
+beyond pymongo's own retryable reads and writes. Every call carries a deadline (`MongoSettings.timeout_ms`, the
+client's `timeoutMS`).
+
+Values are stored so a caller can never act on the query language and so no key is ever a field name: state,
+frame bodies, op-record results and outbox payloads are one JSON text each (dots, dollar signs and Unicode in
+keys survive exactly), and every datetime is fixed-width UTC text (microseconds survive, BSON dates keep only
+milliseconds, and the text sorts as time). Filters are built from literals plus identifiers that `_text` has
+checked are `str`, so a dict like `{"$ne": None}` is refused, never evaluated.
+
+Indexes are created by the explicit, repeatable `MongoStore.setup()` (or `ensure_indexes`), not on first use;
+`open()` refuses a database where they are missing (`MongoNotSetUpError`). Connection details live in
+`MongoSettings.uri` (a `SecretStr`) and never reach an error message (this module logs nothing: the repository's
+ruff base bans the standard `logging` module and the organisation's logging package is not a dependency yet): connection failures are
+re-raised as `MongoConnectionError` carrying only the exception's type name.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pymongo import ASCENDING, AsyncMongoClient, IndexModel
+from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.asynchronous.collection import AsyncCollection
+from pymongo.errors import DocumentTooLarge, DuplicateKeyError, OperationFailure, PyMongoError
+from pymongo.read_concern import ReadConcern
+
+from domain_state.errors import OpRecordTakenError, VersionConflictError
+from domain_state.frames import FRAME_LIST, Frame
+from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+
+_T = TypeVar("_T")
+
+_MIN_WIRE_VERSION = 8  # MongoDB 4.2: transactions on replica sets and sharded clusters
+_NAMESPACE_NOT_FOUND = 26
+_BSON_OBJECT_TOO_LARGE = 10334
+
+AGGREGATES = "aggregates"
+FRAMES = "frames"
+OP_RECORDS = "op_records"
+OUTBOX = "outbox"
+
+_INDEXES: dict[str, list[IndexModel]] = {
+    AGGREGATES: [],
+    FRAMES: [
+        IndexModel(
+            [("aggregate_id", ASCENDING), ("version", ASCENDING), ("seq", ASCENDING)],
+            unique=True,
+            name="frames_position",
+        ),
+        IndexModel([("aggregate_id", ASCENDING), ("item_id", ASCENDING)], name="frames_by_item"),
+    ],
+    OP_RECORDS: [
+        IndexModel([("key", ASCENDING), ("op_id", ASCENDING)], unique=True, name="op_records_key"),
+        IndexModel([("expires_at", ASCENDING)], name="op_records_expiry"),
+    ],
+    OUTBOX: [IndexModel([("claimed_until", ASCENDING), ("created_at", ASCENDING)], name="outbox_ready")],
+}
+_REQUIRED_INDEXES = {name: {i.document["name"] for i in models} for name, models in _INDEXES.items()}
+
+
+class MongoStoreError(Exception):
+    """Base of the errors this adapter names. None of their messages carries connection details."""
+
+
+class MongoConnectionError(MongoStoreError):
+    """The server could not be reached or refused the handshake. The message has the underlying exception's type
+    name only, because a driver's own message can contain the host and user."""
+
+
+class MongoTransactionsUnsupportedError(MongoStoreError):
+    """The server is a standalone `mongod` (or older than 4.2): it cannot run the commit transaction. Use a
+    replica set (a single-node one is enough) or a sharded cluster."""
+
+
+class MongoNotSetUpError(MongoStoreError):
+    """The collections or unique indexes are missing. Run `await MongoStore.setup()` once (it is repeatable)."""
+
+
+class MongoDocumentTooLargeError(MongoStoreError):
+    """A document in the commit is over MongoDB's size limit (16 MiB). The transaction was aborted, so nothing
+    from that commit was written."""
+
+
+class InvalidStoreKeyError(MongoStoreError, TypeError):
+    """An identifier that must be a string was something else (a dict that could act as a query operator, for
+    one). Refused before any query is built."""
+
+
+class MongoSettings(BaseModel):
+    """Where and how to connect. `uri` is a `SecretStr`: its repr, `str()` and `model_dump()` are masked."""
+
+    model_config = ConfigDict(frozen=True)
+
+    uri: SecretStr
+    database: str = Field(min_length=1)
+    timeout_ms: int = Field(default=10_000, gt=0, description="Deadline for every driver call, as `timeoutMS`.")
+
+    @classmethod
+    def from_env(
+        cls, environ: Mapping[str, str] | None = None, *, prefix: str = "DOMAIN_STATE_MONGO_"
+    ) -> MongoSettings:
+        """Read `<prefix>URI`, `<prefix>DATABASE` and optionally `<prefix>TIMEOUT_MS`. A missing required variable
+        raises `KeyError` naming the variable (never a value)."""
+        env = os.environ if environ is None else environ
+        values: dict[str, Any] = {"uri": env[f"{prefix}URI"], "database": env[f"{prefix}DATABASE"]}
+        if f"{prefix}TIMEOUT_MS" in env:
+            values["timeout_ms"] = int(env[f"{prefix}TIMEOUT_MS"])
+        return cls(**values)
+
+
+def _ts(value: datetime) -> str:
+    """Fixed-width UTC text: sorts as time and keeps microseconds (same shape as `SqliteStore`)."""
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _opt_ts(value: datetime | None) -> str | None:
+    return None if value is None else _ts(value)
+
+
+def _dump(value: Any) -> str:
+    """JSON text of `value`. Compact UTF-8 when it encodes; ASCII escapes when a lone surrogate would not."""
+    text = json.dumps(value, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(value, ensure_ascii=True)
+    return text
+
+
+def _text(name: str, value: object) -> str:
+    if type(value) is not str:
+        raise InvalidStoreKeyError(f"{name} must be a str, got {type(value).__name__}")
+    return value
+
+
+def _too_large() -> MongoDocumentTooLargeError:
+    return MongoDocumentTooLargeError(
+        "a document in this commit is over MongoDB's size limit; the commit was aborted and nothing was written"
+    )
+
+
+async def ensure_indexes(db: Any) -> None:
+    """Create the store's collections and indexes in `db` (an `AsyncDatabase`) when missing. Repeatable: an
+    existing collection or index with the same definition is left alone."""
+    existing = set(await db.list_collection_names())
+    for name, models in _INDEXES.items():
+        if name not in existing:
+            try:
+                await db.create_collection(name)
+            except OperationFailure as exc:
+                if exc.code != 48:  # NamespaceExists: another process created it first
+                    raise
+        if models:
+            await db[name].create_indexes(models)
+
+
+class MongoStore:
+    """`settings` says where to connect. The client is opened lazily on first use (or `await store.open()` to
+    fail fast), so the constructor is synchronous."""
+
+    def __init__(self, settings: MongoSettings) -> None:
+        self._settings = settings
+        self._client: AsyncMongoClient | None = None
+        self._opening = asyncio.Lock()
+        self._before_commit: list[Callable[[], Awaitable[object]]] = []
+        self._in_hook = False
+
+    def __repr__(self) -> str:
+        return f"MongoStore(database={self._settings.database!r})"
+
+    async def open(self) -> AsyncMongoClient:
+        """Connect and check the server and the setup. Called by every operation; call it early to fail fast.
+        Raises `MongoConnectionError`, `MongoTransactionsUnsupportedError` or `MongoNotSetUpError`."""
+        if self._client is not None:
+            return self._client
+        async with self._opening:
+            if self._client is None:
+                client = AsyncMongoClient(
+                    self._settings.uri.get_secret_value(),
+                    timeoutMS=self._settings.timeout_ms,
+                    serverSelectionTimeoutMS=self._settings.timeout_ms,
+                    appname="domain-state",
+                )
+                try:
+                    await self._check(client)
+                except BaseException:
+                    await client.close()
+                    raise
+                self._client = client
+        return self._client
+
+    async def setup(self) -> None:
+        """Create collections and indexes. Explicit and repeatable; run it from a deploy step or a test fixture,
+        then `open()` accepts the database."""
+        client = AsyncMongoClient(
+            self._settings.uri.get_secret_value(),
+            timeoutMS=self._settings.timeout_ms,
+            serverSelectionTimeoutMS=self._settings.timeout_ms,
+            appname="domain-state-setup",
+        )
+        try:
+            await self._hello(client)
+            await ensure_indexes(client[self._settings.database])
+        except PyMongoError as exc:
+            raise MongoConnectionError(f"MongoDB setup failed ({type(exc).__name__})") from None
+        finally:
+            await client.close()
+
+    async def close(self) -> None:
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.close()
+
+    # --- startup checks ---------------------------------------------------------------------------
+
+    @staticmethod
+    async def _hello(client: AsyncMongoClient) -> dict[str, Any]:
+        try:
+            return await client.admin.command("hello")
+        except PyMongoError as exc:
+            raise MongoConnectionError(f"could not reach MongoDB ({type(exc).__name__})") from None
+
+    async def _check(self, client: AsyncMongoClient) -> None:
+        hello = await self._hello(client)
+        in_replica_set = "setName" in hello
+        behind_mongos = hello.get("msg") == "isdbgrid"
+        if not (in_replica_set or behind_mongos) or hello.get("maxWireVersion", 0) < _MIN_WIRE_VERSION:
+            raise MongoTransactionsUnsupportedError(
+                "the MongoDB server cannot run transactions: use a replica set (a single node is enough) or a "
+                "sharded cluster, MongoDB 4.2 or newer"
+            )
+        db = client[self._settings.database]
+        try:
+            for name, wanted in _REQUIRED_INDEXES.items():
+                try:
+                    have = {i["name"] async for i in await db[name].list_indexes()}
+                except OperationFailure as exc:
+                    if exc.code != _NAMESPACE_NOT_FOUND:
+                        raise
+                    have = set()
+                if not have:
+                    raise MongoNotSetUpError(f"collection {name!r} is missing: run MongoStore.setup()")
+                if not wanted <= have:
+                    raise MongoNotSetUpError(
+                        f"collection {name!r} lacks indexes {sorted(wanted - have)}: run MongoStore.setup()"
+                    )
+        except PyMongoError as exc:
+            raise MongoConnectionError(f"could not inspect MongoDB indexes ({type(exc).__name__})") from None
+
+    # --- Store port -------------------------------------------------------------------------------
+
+    async def load(self, aggregate_id: str) -> StoredAggregate | None:
+        _text("aggregate_id", aggregate_id)
+        doc = await (await self._col(AGGREGATES)).find_one({"_id": aggregate_id})
+        if doc is None:
+            return None
+        return StoredAggregate(
+            type=doc["type"],
+            id=aggregate_id,
+            scope_id=doc["scope_id"],
+            version=doc["version"],
+            state=json.loads(doc["state"]),
+        )
+
+    async def commit(self, commit: Commit) -> None:
+        _text("aggregate_id", commit.aggregate_id)
+        if self._before_commit and not self._in_hook:
+            self._in_hook = True
+            try:
+                await self._before_commit.pop(0)()
+            finally:
+                self._in_hook = False
+        try:
+            await self._transaction(lambda session: self._commit(session, commit))
+        except DocumentTooLarge:
+            raise _too_large() from None
+        except OperationFailure as exc:
+            if exc.code == _BSON_OBJECT_TOO_LARGE:
+                raise _too_large() from None
+            raise
+
+    async def get_op_record(self, key: str, op_id: str, now: datetime) -> OpRecord | None:
+        query = {"key": _text("key", key), "op_id": _text("op_id", op_id)}
+        doc = await (await self._col(OP_RECORDS)).find_one(query)
+        if doc is None or doc["expires_at"] <= _ts(now):
+            return None
+        return OpRecord(
+            key=key,
+            op_id=op_id,
+            fingerprint=doc["fingerprint"],
+            result=json.loads(doc["result"]),
+            expires_at=datetime.fromisoformat(doc["expires_at"]),
+            created_at=None if doc["created_at"] is None else datetime.fromisoformat(doc["created_at"]),
+        )
+
+    async def read_frames(self, aggregate_id: str, since_version: int) -> list[Frame] | None:
+        _text("aggregate_id", aggregate_id)
+        since = int(since_version)
+
+        async def read(session: AsyncClientSession) -> tuple[list[dict[str, Any]], int | None]:
+            frames = (
+                await (await self._col(FRAMES))
+                .find({"aggregate_id": aggregate_id, "version": {"$gt": since}}, session=session)
+                .sort([("version", 1), ("seq", 1)])
+                .to_list()
+            )
+            head = await (await self._col(AGGREGATES)).find_one({"_id": aggregate_id}, session=session)
+            return frames, None if head is None else head["version"]
+
+        docs, head = await self._transaction(read)
+        frames = self._decode(docs)
+        head_version = head if head is not None else since
+        first = frames[0].version if frames else None
+        if (first is None and head_version > since) or (first is not None and first > since + 1):
+            return None
+        return frames
+
+    async def history(self, aggregate_id: str, item_id: str | None = None) -> list[Frame]:
+        query: dict[str, Any] = {"aggregate_id": _text("aggregate_id", aggregate_id)}
+        if item_id is not None:
+            query["item_id"] = _text("item_id", item_id)
+        docs = await (await self._col(FRAMES)).find(query).sort([("version", 1), ("seq", 1)]).to_list()
+        return self._decode(docs)
+
+    # --- OutboxStore port -------------------------------------------------------------------------
+
+    async def claim_outbox(
+        self, now: datetime, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)
+    ) -> list[OutboxEntry]:
+        if limit <= 0:
+            return []
+        until = now + lease
+
+        async def claim(session: AsyncClientSession) -> list[OutboxEntry]:
+            col = await self._col(OUTBOX)
+            ready = {"$or": [{"claimed_until": None}, {"claimed_until": {"$lte": _ts(now)}}]}
+            docs = await col.find(ready, session=session).sort([("created_at", 1), ("_id", 1)]).limit(limit).to_list()
+            if docs:
+                await col.update_many(
+                    {"_id": {"$in": [d["_id"] for d in docs]}},
+                    {"$set": {"claimed_until": _ts(until)}, "$inc": {"attempts": 1}},
+                    session=session,
+                )
+            return [
+                OutboxEntry(
+                    id=d["_id"],
+                    topic=d["topic"],
+                    key=d["key"],
+                    aggregate_id=d["aggregate_id"],
+                    version=d["version"],
+                    payload=json.loads(d["payload"]),
+                    created_at=datetime.fromisoformat(d["created_at"]),
+                    attempts=d["attempts"] + 1,
+                    claimed_until=until,
+                )
+                for d in docs
+            ]
+
+        return await self._transaction(claim)
+
+    async def mark_outbox_done(self, entry_ids: list[str]) -> None:
+        ids = [_text("entry id", i) for i in entry_ids]
+        if ids:
+            await (await self._col(OUTBOX)).delete_many({"_id": {"$in": ids}})
+
+    # --- retention --------------------------------------------------------------------------------
+
+    async def compact(self, aggregate_id: str, through_version: int) -> None:
+        """Drop frames with version <= through_version, as a retention job would. `read_frames` then answers
+        None for any `since_version` below the new floor."""
+        query = {"aggregate_id": _text("aggregate_id", aggregate_id), "version": {"$lte": int(through_version)}}
+        await (await self._col(FRAMES)).delete_many(query)
+
+    async def purge_expired_op_records(self, now: datetime) -> int:
+        """Delete op records whose `expires_at` has passed; returns how many. Optional housekeeping: expired
+        records are already invisible to `get_op_record` and reclaimable by `commit`."""
+        result = await (await self._col(OP_RECORDS)).delete_many({"expires_at": {"$lte": _ts(now)}})
+        return result.deleted_count
+
+    # --- test hooks -------------------------------------------------------------------------------
+
+    def run_before_next_commit(self, action: Callable[[], Awaitable[object]]) -> None:
+        """Simulate another writer winning the race: `action` runs after the next commit's caller has loaded
+        and applied, but before its transaction starts, so that commit's CAS loses (as `InMemoryStore`)."""
+        self._before_commit.append(action)
+
+    # --- internals --------------------------------------------------------------------------------
+
+    async def _col(self, name: str) -> AsyncCollection:
+        client = await self.open()
+        return client[self._settings.database][name]
+
+    async def _transaction(self, body: Callable[[AsyncClientSession], Awaitable[_T]]) -> _T:
+        """Run `body` in a snapshot transaction. `with_transaction` re-runs it for transient errors only, so
+        `body` must keep no state of its own between runs."""
+        client = await self.open()
+        async with client.start_session() as session:
+            return await session.with_transaction(body, read_concern=ReadConcern("snapshot"))
+
+    @staticmethod
+    def _decode(docs: list[dict[str, Any]]) -> list[Frame]:
+        return FRAME_LIST.validate_json("[" + ",".join(d["body"] for d in docs) + "]")
+
+    async def _commit(self, session: AsyncClientSession, c: Commit) -> None:
+        if c.op_record is not None:
+            await self._claim_op_record(session, c.op_record)
+        await self._write_aggregate(session, c)
+        if c.frames:
+            await (await self._col(FRAMES)).insert_many(
+                [
+                    {
+                        "aggregate_id": c.aggregate_id,
+                        "version": f.version,
+                        "seq": f.seq,
+                        "item_id": getattr(f, "item_id", None),
+                        "body": f.model_dump_json(),
+                    }
+                    for f in c.frames
+                ],
+                session=session,
+            )
+        if c.outbox:
+            await (await self._col(OUTBOX)).insert_many(
+                [
+                    {
+                        "_id": _text("entry id", e.id),
+                        "topic": e.topic,
+                        "key": e.key,
+                        "aggregate_id": e.aggregate_id,
+                        "version": e.version,
+                        "payload": _dump(e.payload),
+                        "created_at": _ts(e.created_at),
+                        "attempts": e.attempts,
+                        "claimed_until": _opt_ts(e.claimed_until),
+                    }
+                    for e in c.outbox
+                ],
+                session=session,
+            )
+
+    async def _claim_op_record(self, session: AsyncClientSession, r: OpRecord) -> None:
+        """D8, checked before the CAS: the unique `(key, op_id)` index is the uniqueness check. A held record is
+        replaced only when it had expired by the time this one was made; a live record (or a new record without
+        `created_at`) refuses the commit with `OpRecordTakenError`."""
+        col = await self._col(OP_RECORDS)
+        key, op_id = _text("key", r.key), _text("op_id", r.op_id)
+        doc = {
+            "key": key,
+            "op_id": op_id,
+            "fingerprint": r.fingerprint,
+            "result": _dump(r.result),
+            "expires_at": _ts(r.expires_at),
+            "created_at": _opt_ts(r.created_at),
+        }
+        held = await col.find_one({"key": key, "op_id": op_id}, session=session)
+        taken = OpRecordTakenError(f"op_id {op_id} is already recorded under {key}")
+        if held is None:
+            try:
+                await col.insert_one(doc, session=session)
+            except DuplicateKeyError:
+                raise taken from None
+        elif r.created_at is not None and held["expires_at"] <= _ts(r.created_at):
+            await col.replace_one({"_id": held["_id"]}, doc, session=session)
+        else:
+            raise taken
+
+    async def _write_aggregate(self, session: AsyncClientSession, c: Commit) -> None:
+        col = await self._col(AGGREGATES)
+        doc = {
+            "type": c.aggregate_type,
+            "scope_id": c.scope_id,
+            "version": c.new_version,
+            "state": _dump(c.state),
+        }
+        if c.expected_version is None:
+            if await col.find_one({"_id": c.aggregate_id}, session=session) is None:
+                try:
+                    await col.insert_one({"_id": c.aggregate_id, **doc}, session=session)
+                except DuplicateKeyError:
+                    raise VersionConflictError(
+                        f"aggregate {c.aggregate_id} already exists, expected none", current_version=None
+                    ) from None
+                return
+        else:
+            result = await col.replace_one(
+                {"_id": c.aggregate_id, "version": int(c.expected_version)}, doc, session=session
+            )
+            if result.matched_count == 1:
+                return
+        current = await col.find_one({"_id": c.aggregate_id}, session=session)
+        current_version = None if current is None else current["version"]
+        raise VersionConflictError(
+            f"aggregate {c.aggregate_id} is at version {current_version}, expected {c.expected_version}",
+            current_version=current_version,
+        )
