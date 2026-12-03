@@ -17,7 +17,10 @@ You implement exactly one GitHub issue, on the branch the workflow already creat
 
 ## Checks in this repository
 
-- `uv run --no-sync pytest tests -m "not mongo and not postgres"` runs the tests that need no database.\n- `uv run --no-sync ruff check . && uv run --no-sync ruff format --check .` runs the linter.\n- The database tests run in CI only. Say in the PR text that you did not run them.\n- Never commit a `uv.lock`; this repository has none.
+- `uv run --no-sync pytest tests -m "not mongo and not postgres"` runs the tests that need no database.
+- `uv run --no-sync ruff check . && uv run --no-sync ruff format --check .` runs the linter.
+- The database tests run in CI only. Say in the PR text that you did not run them.
+- Never commit a `uv.lock`; this repository has none.
 
 ## CI contract
 
