@@ -194,7 +194,7 @@ jobs:
       - name: Mongo cases must not be skipped
         run: |
           out=$(pytest tests -m mongo -rs -q --durations=15 2>&1) || { echo "$out"; exit 1; }
-          echo "$out" | tail -5
+          echo "$out" | tail -25
           if echo "$out" | grep -qE "SKIPPED|skipped"; then
               echo "::error::Mongo tests were skipped; the database is not reachable"
               exit 1
