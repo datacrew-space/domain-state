@@ -1,0 +1,57 @@
+name: Dispatch ready issues
+
+# Hands each open issue labelled `ready-for-agent`, whose blockers are closed, to the ci-implementer app.
+# OFF unless the repository variable ISSUE_DISPATCH_ENABLED is `true`. It spends money on agent runs, so
+# only the owner turns it on. Pin `uses:` and `tooling-ref` to the same commit SHA and bump them together.
+#
+# With Infisical, folder /github must hold IMPLEMENTER_APP_ID and IMPLEMENTER_APP_PRIVATE_KEY, and the
+# INFISICAL_AGENT_* identity must be able to read only CLAUDE_CODE_OAUTH_TOKEN in folder /claude.
+
+on:
+  issues:
+    types: [closed, reopened, labeled, unlabeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One dispatch at a time. A waiting run is replaced by the newest one: every run re-reads all candidates.
+concurrency:
+  group: dispatch-ready-issues
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    # The label names must match the reusable workflow's `ready-label` and `needs-human-label` inputs.
+    if: >-
+      ${{ vars.ISSUE_DISPATCH_ENABLED == 'true' && (
+      github.event_name == 'workflow_dispatch' ||
+      github.event.action == 'closed' ||
+      github.event.action == 'reopened' ||
+      github.event.label.name == 'ready-for-agent' ||
+      github.event.label.name == 'needs-human') }}
+    uses: datacrew-space/ci-workflows/.github/workflows/dispatch-ready-issues.yml@f8011be4a38c618a17216bf5700a5b0bd55a8d77
+    # The called jobs need these scopes; without all of them GitHub refuses the run with no log.
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+      actions: read
+      statuses: read
+    with:
+      tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
+      # GitHub-hosted: a fresh machine per job. Never a persistent self-hosted runner (it holds a write token).
+      runs-on: '"ubuntu-24.04"'
+      uv-version: "0.13.7"
+      python-version: "3.13"
+      setup-command: uv venv && uv pip install -e ".[dev]"
+      extra-allowed-tools: "Bash(uv run --no-sync pytest:*),Bash(uv run --no-sync ruff:*)"
+      secret-source: infisical
+      infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
+      infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+    secrets:
+      INFISICAL_AGENT_CLIENT_ID: ${{ secrets.INFISICAL_AGENT_CLIENT_ID }}
+      INFISICAL_AGENT_CLIENT_SECRET: ${{ secrets.INFISICAL_AGENT_CLIENT_SECRET }}
+      INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+      INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
