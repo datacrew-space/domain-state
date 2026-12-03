@@ -41,7 +41,7 @@ jobs:
     with:
       tooling-ref: f8011be4a38c618a17216bf5700a5b0bd55a8d77
       trusted-runs-on: ${{ vars.CI_RUNS_ON }}
-      trusted-actors: '["jaewilson07","alix-at-dc"]'
+      trusted-actors: '[]'
 
   python:
     needs: runner
