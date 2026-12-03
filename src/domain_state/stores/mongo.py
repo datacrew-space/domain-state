@@ -89,6 +89,32 @@ class MongoNotSetUpError(MongoStoreError):
     """The collections or unique indexes are missing. Run `await MongoStore.setup()` once (it is repeatable)."""
 
 
+class MongoIndexConflictError(MongoNotSetUpError):
+    """An index the store needs exists under the same name but with a different definition (not unique, or other
+    keys), so `setup()` cannot create it and will not drop data to fix it. Drop that index (or the collection, if
+    it is empty) and run `setup()` again."""
+
+
+class MongoConfigurationError(MongoStoreError):
+    """The connection string or an option is malformed. The message never echoes it."""
+
+
+class MongoAuthorizationError(MongoStoreError):
+    """The login was refused (wrong credentials) or is not allowed this operation on this database (it needs
+    `readWrite`, which includes `listIndexes`, `createCollection` and `createIndex` for `setup()`)."""
+
+
+class MongoCommitUnknownError(MongoStoreError):
+    """The connection or the deadline failed while the transaction was committing, so the commit may or may not
+    have been applied. Do not assume either: read the aggregate (or replay the same `op_id`, which is refused if
+    the first attempt landed) before writing again."""
+
+
+class MongoOperationError(MongoStoreError):
+    """The server refused an operation after startup. The message has the driver exception's type name and the
+    server's error code only."""
+
+
 class MongoDocumentTooLargeError(MongoStoreError):
     """A document in the commit is over MongoDB's size limit (16 MiB). The transaction was aborted, so nothing
     from that commit was written."""
