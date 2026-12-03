@@ -64,7 +64,7 @@ jobs:
     # Hosted ubuntu-latest is now 26.04, which the MongoDB step below has no pinned tarball for, so hosted runs
     # use 24.04. Lift this once a pinned tarball for a newer Ubuntu is added to that step.
     runs-on: ${{ needs.runner.outputs.runs-on == '"ubuntu-latest"' && 'ubuntu-24.04' || fromJSON(needs.runner.outputs.runs-on) }}
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     env:
       DOMAIN_STATE_TEST_POSTGRES_DSN: postgresql://postgres:test@127.0.0.1:5432/domain_state_test
@@ -185,15 +185,15 @@ jobs:
           print("auth replica set ready, logins created")
           PY
 
-      - name: Unit tests, SQLite, Postgres and Mongo store tests
-        run: pytest tests --ignore=tests/conformance -ra --durations=15
+      - name: Unit tests, SQLite and Postgres store tests
+        run: pytest tests --ignore=tests/conformance -m "not mongo" -ra --durations=15
 
       - name: Conformance suite
-        run: pytest tests/conformance -ra
+        run: pytest tests/conformance -m "not mongo" -ra
 
       - name: Mongo cases must not be skipped
         run: |
-          out=$(pytest tests -m mongo -rs -q 2>&1) || { echo "$out"; exit 1; }
+          out=$(pytest tests -m mongo -rs -q --durations=15 2>&1) || { echo "$out"; exit 1; }
           echo "$out" | tail -5
           if echo "$out" | grep -qE "SKIPPED|skipped"; then
               echo "::error::Mongo tests were skipped; the database is not reachable"
