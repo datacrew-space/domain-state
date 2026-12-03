@@ -6,7 +6,13 @@ needs a replica set or a sharded cluster, so `open()` refuses a standalone serve
 `MongoTransactionsUnsupportedError`. `with_transaction` retries the callback only for errors MongoDB labels
 `TransientTransactionError` (and a commit labelled `UnknownTransactionCommitResult`); nothing else is retried here
 beyond pymongo's own retryable reads and writes. Every call carries a deadline (`MongoSettings.timeout_ms`, the
-client's `timeoutMS`).
+client's `timeoutMS`). Writes are majority and reads are primary whatever the URI says, and the pool is bounded by
+`MongoSettings.max_pool_size` (default 10: the server is shared).
+
+A driver error from any public method is re-raised as a named `MongoStoreError` with only the exception's type name
+and the server's error code (`MongoConnectionError`, `MongoAuthorizationError`, `MongoOperationError`; a commit that
+may have landed is `MongoCommitUnknownError`). The one exception is a unique-index violation on insert (the same
+frame twice), which stays pymongo's `DuplicateKeyError` or `BulkWriteError`.
 
 Values are stored so a caller can never act on the query language and so no key is ever a field name: state,
 frame bodies, op-record results and outbox payloads are one JSON text each (dots, dollar signs and Unicode in
@@ -15,15 +21,17 @@ milliseconds, and the text sorts as time). Filters are built from literals plus 
 checked are `str`, so a dict like `{"$ne": None}` is refused, never evaluated.
 
 Indexes are created by the explicit, repeatable `MongoStore.setup()` (or `ensure_indexes`), not on first use;
-`open()` refuses a database where they are missing (`MongoNotSetUpError`). Connection details live in
+`open()` refuses a database where they are missing or defined differently (`MongoNotSetUpError`: keys in order and
+uniqueness are checked, not only names), and `setup()` refuses to replace a differing index
+(`MongoIndexConflictError`). Connection details live in
 `MongoSettings.uri` (a `SecretStr`) and never reach an error message (this module logs nothing: the repository's
-ruff base bans the standard `logging` module and the organisation's logging package is not a dependency yet): connection failures are
-re-raised as `MongoConnectionError` carrying only the exception's type name.
+ruff base bans the standard `logging` module and the organisation's logging package is not a dependency yet).
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
@@ -31,11 +39,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
-from pymongo import ASCENDING, AsyncMongoClient, IndexModel
+from pymongo import ASCENDING, AsyncMongoClient, IndexModel, ReadPreference
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.collection import AsyncCollection
-from pymongo.errors import DocumentTooLarge, DuplicateKeyError, OperationFailure, PyMongoError
+from pymongo.errors import (
+    BulkWriteError,
+    ConfigurationError,
+    ConnectionFailure,
+    DocumentTooLarge,
+    DuplicateKeyError,
+    OperationFailure,
+    PyMongoError,
+)
 from pymongo.read_concern import ReadConcern
+from pymongo.write_concern import WriteConcern
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import FRAME_LIST, Frame
@@ -45,7 +62,18 @@ _T = TypeVar("_T")
 
 _MIN_WIRE_VERSION = 8  # MongoDB 4.2: transactions on replica sets and sharded clusters
 _NAMESPACE_NOT_FOUND = 26
+_NAMESPACE_EXISTS = 48
+_UNAUTHORIZED = 13
+_AUTHENTICATION_FAILED = 18
+_INDEX_CONFLICT_CODES = frozenset({85, 86})  # IndexOptionsConflict, IndexKeySpecsConflict
+_DUPLICATE_KEY = 11000
 _BSON_OBJECT_TOO_LARGE = 10334
+_UNKNOWN_COMMIT = "UnknownTransactionCommitResult"
+
+# `claim_outbox` reads at most `max(limit * _CLAIM_SCAN_FACTOR, _CLAIM_SCAN_MIN)` of the oldest entries to find
+# `limit` ready ones, so one claim costs the same however long the backlog is.
+_CLAIM_SCAN_FACTOR = 10
+_CLAIM_SCAN_MIN = 100
 
 AGGREGATES = "aggregates"
 FRAMES = "frames"
@@ -66,9 +94,19 @@ _INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("key", ASCENDING), ("op_id", ASCENDING)], unique=True, name="op_records_key"),
         IndexModel([("expires_at", ASCENDING)], name="op_records_expiry"),
     ],
-    OUTBOX: [IndexModel([("claimed_until", ASCENDING), ("created_at", ASCENDING)], name="outbox_ready")],
+    OUTBOX: [IndexModel([("created_at", ASCENDING), ("_id", ASCENDING)], name="outbox_order")],
 }
-_REQUIRED_INDEXES = {name: {i.document["name"] for i in models} for name, models in _INDEXES.items()}
+OUTBOX_ORDER = "outbox_order"
+
+
+def _definition(index: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], bool]:
+    """What makes an index the one the store needs: its keys in order, and whether it is unique."""
+    return list(index["key"].items()), bool(index.get("unique", False))
+
+
+_REQUIRED_INDEXES = {
+    name: {i.document["name"]: _definition(i.document) for i in models} for name, models in _INDEXES.items()
+}
 
 
 class MongoStoreError(Exception):
@@ -133,17 +171,24 @@ class MongoSettings(BaseModel):
     uri: SecretStr
     database: str = Field(min_length=1)
     timeout_ms: int = Field(default=10_000, gt=0, description="Deadline for every driver call, as `timeoutMS`.")
+    max_pool_size: int = Field(
+        default=10,
+        gt=0,
+        description="Most connections one client keeps, as `maxPoolSize` (it wins over the URI). The server is shared.",
+    )
 
     @classmethod
     def from_env(
         cls, environ: Mapping[str, str] | None = None, *, prefix: str = "DOMAIN_STATE_MONGO_"
     ) -> MongoSettings:
-        """Read `<prefix>URI`, `<prefix>DATABASE` and optionally `<prefix>TIMEOUT_MS`. A missing required variable
-        raises `KeyError` naming the variable (never a value)."""
+        """Read `<prefix>URI`, `<prefix>DATABASE` and optionally `<prefix>TIMEOUT_MS` and `<prefix>MAX_POOL_SIZE`. A
+        missing required variable raises `KeyError` naming the variable (never a value)."""
         env = os.environ if environ is None else environ
         values: dict[str, Any] = {"uri": env[f"{prefix}URI"], "database": env[f"{prefix}DATABASE"]}
         if f"{prefix}TIMEOUT_MS" in env:
             values["timeout_ms"] = int(env[f"{prefix}TIMEOUT_MS"])
+        if f"{prefix}MAX_POOL_SIZE" in env:
+            values["max_pool_size"] = int(env[f"{prefix}MAX_POOL_SIZE"])
         return cls(**values)
 
 
@@ -178,19 +223,84 @@ def _too_large() -> MongoDocumentTooLargeError:
     )
 
 
+def _translate(exc: PyMongoError) -> MongoStoreError:
+    """The named error for a driver error, built from the exception's type name and the server's error code only
+    (a driver message can carry host, port or user). A label the server or driver put on the error comes first:
+    `UnknownTransactionCommitResult` means the commit may have landed."""
+    kind = type(exc).__name__
+    if exc.has_error_label(_UNKNOWN_COMMIT):
+        return MongoCommitUnknownError(
+            f"the commit may or may not have been applied ({kind}): read the aggregate or replay the same op_id "
+            "before writing again"
+        )
+    code = exc.code if isinstance(exc, OperationFailure) else None
+    if code in (_UNAUTHORIZED, _AUTHENTICATION_FAILED):
+        return MongoAuthorizationError(
+            f"the MongoDB login was refused or is not allowed this operation (code {code}): check the credentials, "
+            "the user's roles and the database name"
+        )
+    if code == _BSON_OBJECT_TOO_LARGE:
+        return _too_large()
+    if isinstance(exc, ConnectionFailure) or exc.timeout:
+        return MongoConnectionError(f"MongoDB did not answer in time or the connection failed ({kind})")
+    return MongoOperationError(f"MongoDB refused the operation ({kind}, code {code})")
+
+
+def _is_duplicate_key(exc: PyMongoError) -> bool:
+    """A write refused by a unique index. Left as the driver's own error: it is a caller bug (the same frame
+    twice), not an outage."""
+    if isinstance(exc, DuplicateKeyError):
+        return True
+    if isinstance(exc, BulkWriteError):
+        write_errors = exc.details.get("writeErrors", [])
+        return bool(write_errors) and all(e.get("code") == _DUPLICATE_KEY for e in write_errors)
+    return False
+
+
+def _mapped[**P, R](method: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+    """Re-raise a driver error from a public method as the named `MongoStoreError` it stands for (`_translate`),
+    with no cause attached, so host and port never reach the caller. Cancellation is not a driver error and
+    passes through untouched."""
+
+    @functools.wraps(method)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await method(*args, **kwargs)
+        except PyMongoError as exc:
+            if _is_duplicate_key(exc):
+                raise
+            raise _translate(exc) from None
+
+    return wrapper
+
+
 async def ensure_indexes(db: Any) -> None:
     """Create the store's collections and indexes in `db` (an `AsyncDatabase`) when missing. Repeatable: an
-    existing collection or index with the same definition is left alone."""
+    existing collection or index with the same definition is left alone. An index that exists under the same name
+    with another definition raises `MongoIndexConflictError`, and nothing is dropped."""
     existing = set(await db.list_collection_names())
     for name, models in _INDEXES.items():
         if name not in existing:
             try:
                 await db.create_collection(name)
             except OperationFailure as exc:
-                if exc.code != 48:  # NamespaceExists: another process created it first
+                if exc.code != _NAMESPACE_EXISTS:  # another process created it first
                     raise
-        if models:
-            await db[name].create_indexes(models)
+        for model in models:
+            try:
+                await db[name].create_indexes([model])
+            except OperationFailure as exc:
+                if exc.code not in _INDEX_CONFLICT_CODES:
+                    raise
+                raise MongoIndexConflictError(
+                    f"index {model.document['name']!r} on {name!r} exists with a different definition: drop it "
+                    "and run MongoStore.setup() again"
+                ) from None
+
+
+class _CreateRace(Exception):
+    """Inside the commit transaction: the aggregate was created by someone else between the read and the insert.
+    The transaction cannot read after this, so `commit` reads the version outside it."""
 
 
 class MongoStore:
@@ -214,12 +324,7 @@ class MongoStore:
             return self._client
         async with self._opening:
             if self._client is None:
-                client = AsyncMongoClient(
-                    self._settings.uri.get_secret_value(),
-                    timeoutMS=self._settings.timeout_ms,
-                    serverSelectionTimeoutMS=self._settings.timeout_ms,
-                    appname="domain-state",
-                )
+                client = self._new_client("domain-state")
                 try:
                     await self._check(client)
                 except BaseException:
@@ -231,17 +336,12 @@ class MongoStore:
     async def setup(self) -> None:
         """Create collections and indexes. Explicit and repeatable; run it from a deploy step or a test fixture,
         then `open()` accepts the database."""
-        client = AsyncMongoClient(
-            self._settings.uri.get_secret_value(),
-            timeoutMS=self._settings.timeout_ms,
-            serverSelectionTimeoutMS=self._settings.timeout_ms,
-            appname="domain-state-setup",
-        )
+        client = self._new_client("domain-state-setup")
         try:
             await self._hello(client)
             await ensure_indexes(client[self._settings.database])
         except PyMongoError as exc:
-            raise MongoConnectionError(f"MongoDB setup failed ({type(exc).__name__})") from None
+            raise _translate(exc) from None
         finally:
             await client.close()
 
@@ -252,12 +352,28 @@ class MongoStore:
 
     # --- startup checks ---------------------------------------------------------------------------
 
+    def _new_client(self, appname: str) -> AsyncMongoClient:
+        """The client, with the settings that must hold whatever the URI says: majority writes (a commit the
+        caller treats as replayable must survive a failover), primary reads, a bounded pool and a deadline."""
+        try:
+            return AsyncMongoClient(
+                self._settings.uri.get_secret_value(),
+                timeoutMS=self._settings.timeout_ms,
+                serverSelectionTimeoutMS=self._settings.timeout_ms,
+                maxPoolSize=self._settings.max_pool_size,
+                w="majority",
+                readPreference="primary",
+                appname=appname,
+            )
+        except (ConfigurationError, ValueError):
+            raise MongoConfigurationError("the MongoDB connection string or an option is malformed") from None
+
     @staticmethod
     async def _hello(client: AsyncMongoClient) -> dict[str, Any]:
         try:
             return await client.admin.command("hello")
         except PyMongoError as exc:
-            raise MongoConnectionError(f"could not reach MongoDB ({type(exc).__name__})") from None
+            raise _translate(exc) from None
 
     async def _check(self, client: AsyncMongoClient) -> None:
         hello = await self._hello(client)
@@ -272,22 +388,27 @@ class MongoStore:
         try:
             for name, wanted in _REQUIRED_INDEXES.items():
                 try:
-                    have = {i["name"] async for i in await db[name].list_indexes()}
+                    have = {i["name"]: i async for i in await db[name].list_indexes()}
                 except OperationFailure as exc:
                     if exc.code != _NAMESPACE_NOT_FOUND:
                         raise
-                    have = set()
+                    have = {}
                 if not have:
                     raise MongoNotSetUpError(f"collection {name!r} is missing: run MongoStore.setup()")
-                if not wanted <= have:
-                    raise MongoNotSetUpError(
-                        f"collection {name!r} lacks indexes {sorted(wanted - have)}: run MongoStore.setup()"
-                    )
+                if missing := sorted(set(wanted) - set(have)):
+                    raise MongoNotSetUpError(f"collection {name!r} lacks indexes {missing}: run MongoStore.setup()")
+                for index, definition in wanted.items():
+                    if _definition(have[index]) != definition:
+                        raise MongoNotSetUpError(
+                            f"index {index!r} on {name!r} is not as required (same keys in the same order, "
+                            "unique where the store needs it): drop it and run MongoStore.setup()"
+                        )
         except PyMongoError as exc:
-            raise MongoConnectionError(f"could not inspect MongoDB indexes ({type(exc).__name__})") from None
+            raise _translate(exc) from None
 
     # --- Store port -------------------------------------------------------------------------------
 
+    @_mapped
     async def load(self, aggregate_id: str) -> StoredAggregate | None:
         _text("aggregate_id", aggregate_id)
         doc = await (await self._col(AGGREGATES)).find_one({"_id": aggregate_id})
@@ -301,6 +422,7 @@ class MongoStore:
             state=json.loads(doc["state"]),
         )
 
+    @_mapped
     async def commit(self, commit: Commit) -> None:
         _text("aggregate_id", commit.aggregate_id)
         if self._before_commit and not self._in_hook:
@@ -313,11 +435,15 @@ class MongoStore:
             await self._transaction(lambda session: self._commit(session, commit))
         except DocumentTooLarge:
             raise _too_large() from None
-        except OperationFailure as exc:
-            if exc.code == _BSON_OBJECT_TOO_LARGE:
-                raise _too_large() from None
-            raise
+        except _CreateRace:
+            doc = await (await self._col(AGGREGATES)).find_one({"_id": commit.aggregate_id})
+            current_version = None if doc is None else doc["version"]
+            raise VersionConflictError(
+                f"aggregate {commit.aggregate_id} is at version {current_version}, expected none",
+                current_version=current_version,
+            ) from None
 
+    @_mapped
     async def get_op_record(self, key: str, op_id: str, now: datetime) -> OpRecord | None:
         query = {"key": _text("key", key), "op_id": _text("op_id", op_id)}
         doc = await (await self._col(OP_RECORDS)).find_one(query)
@@ -332,6 +458,7 @@ class MongoStore:
             created_at=None if doc["created_at"] is None else datetime.fromisoformat(doc["created_at"]),
         )
 
+    @_mapped
     async def read_frames(self, aggregate_id: str, since_version: int) -> list[Frame] | None:
         _text("aggregate_id", aggregate_id)
         since = int(since_version)
@@ -354,6 +481,7 @@ class MongoStore:
             return None
         return frames
 
+    @_mapped
     async def history(self, aggregate_id: str, item_id: str | None = None) -> list[Frame]:
         query: dict[str, Any] = {"aggregate_id": _text("aggregate_id", aggregate_id)}
         if item_id is not None:
@@ -363,6 +491,7 @@ class MongoStore:
 
     # --- OutboxStore port -------------------------------------------------------------------------
 
+    @_mapped
     async def claim_outbox(
         self, now: datetime, *, limit: int = 100, lease: timedelta = timedelta(minutes=5)
     ) -> list[OutboxEntry]:
@@ -372,14 +501,30 @@ class MongoStore:
 
         async def claim(session: AsyncClientSession) -> list[OutboxEntry]:
             col = await self._col(OUTBOX)
-            ready = {"$or": [{"claimed_until": None}, {"claimed_until": {"$lte": _ts(now)}}]}
-            docs = await col.find(ready, session=session).sort([("created_at", 1), ("_id", 1)]).limit(limit).to_list()
-            if docs:
-                await col.update_many(
-                    {"_id": {"$in": [d["_id"] for d in docs]}},
-                    {"$set": {"claimed_until": _ts(until)}, "$inc": {"attempts": 1}},
-                    session=session,
-                )
+            # Walk the oldest entries in index order (no sort stage), at most one window of them, and take the
+            # first `limit` that are ready. Entries further back wait until the leased ones ahead of them are
+            # done or their leases lapse.
+            window = max(limit * _CLAIM_SCAN_FACTOR, _CLAIM_SCAN_MIN)
+            oldest = (
+                await col.find({}, projection={"claimed_until": 1}, session=session)
+                .sort([("created_at", 1), ("_id", 1)])
+                .hint(OUTBOX_ORDER)
+                .limit(window)
+                .to_list()
+            )
+            now_text = _ts(now)
+            ids = [h["_id"] for h in oldest if h["claimed_until"] is None or h["claimed_until"] <= now_text][:limit]
+            if not ids:
+                return []
+            position = {entry_id: i for i, entry_id in enumerate(ids)}
+            docs = sorted(
+                await col.find({"_id": {"$in": ids}}, session=session).to_list(), key=lambda d: position[d["_id"]]
+            )
+            await col.update_many(
+                {"_id": {"$in": ids}},
+                {"$set": {"claimed_until": _ts(until)}, "$inc": {"attempts": 1}},
+                session=session,
+            )
             return [
                 OutboxEntry(
                     id=d["_id"],
@@ -397,6 +542,7 @@ class MongoStore:
 
         return await self._transaction(claim)
 
+    @_mapped
     async def mark_outbox_done(self, entry_ids: list[str]) -> None:
         ids = [_text("entry id", i) for i in entry_ids]
         if ids:
@@ -404,12 +550,14 @@ class MongoStore:
 
     # --- retention --------------------------------------------------------------------------------
 
+    @_mapped
     async def compact(self, aggregate_id: str, through_version: int) -> None:
         """Drop frames with version <= through_version, as a retention job would. `read_frames` then answers
         None for any `since_version` below the new floor."""
         query = {"aggregate_id": _text("aggregate_id", aggregate_id), "version": {"$lte": int(through_version)}}
         await (await self._col(FRAMES)).delete_many(query)
 
+    @_mapped
     async def purge_expired_op_records(self, now: datetime) -> int:
         """Delete op records whose `expires_at` has passed; returns how many. Optional housekeeping: expired
         records are already invisible to `get_op_record` and reclaimable by `commit`."""
@@ -434,7 +582,12 @@ class MongoStore:
         `body` must keep no state of its own between runs."""
         client = await self.open()
         async with client.start_session() as session:
-            return await session.with_transaction(body, read_concern=ReadConcern("snapshot"))
+            return await session.with_transaction(
+                body,
+                read_concern=ReadConcern("snapshot"),
+                write_concern=WriteConcern("majority"),
+                read_preference=ReadPreference.PRIMARY,
+            )
 
     @staticmethod
     def _decode(docs: list[dict[str, Any]]) -> list[Frame]:
@@ -516,9 +669,7 @@ class MongoStore:
                 try:
                     await col.insert_one({"_id": c.aggregate_id, **doc}, session=session)
                 except DuplicateKeyError:
-                    raise VersionConflictError(
-                        f"aggregate {c.aggregate_id} already exists, expected none", current_version=None
-                    ) from None
+                    raise _CreateRace from None
                 return
         else:
             result = await col.replace_one(

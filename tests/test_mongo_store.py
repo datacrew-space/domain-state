@@ -455,7 +455,8 @@ async def test_estimate_example_runs_end_to_end_on_mongo():
 MALFORMED_URIS = [
     f"mongodb://svc-user:{SECRET}@/?directConnection=true",
     f"notmongodb://svc-user:{SECRET}@127.0.0.1:1/",
-    f"mongodb://svc-user:{SECRET}@127.0.0.1:1/?maxPoolSize=lots",
+    f"mongodb://svc-user:{SECRET}@127.0.0.1:99999/",
+    f"mongodb://svc-user:{SECRET}@127.0.0.1:1/?heartbeatFrequencyMS=1",
 ]
 
 
