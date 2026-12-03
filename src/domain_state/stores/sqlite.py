@@ -15,13 +15,22 @@ import asyncio
 import json
 import sqlite3
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TypeVar
 
 from domain_state.errors import OpRecordTakenError, VersionConflictError
 from domain_state.frames import FRAME_LIST, Frame
-from domain_state.ports import Commit, OpRecord, OutboxEntry, StoredAggregate
+from domain_state.ports import (
+    Commit,
+    ListedAggregate,
+    ListingBackfill,
+    ListPosition,
+    OpRecord,
+    OutboxEntry,
+    StoredAggregate,
+)
+from domain_state.stores._listing import BACKFILL_BATCH, legacy_fields
 
 T = TypeVar("T")
 
@@ -45,6 +54,11 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
 """
 
+# Listing columns, added to `aggregates` by `_migrate` so a file made by an earlier version opens unchanged: they
+# are NULL until the aggregate is next written (updated_at) or `backfill_listing` runs (owner_id, created_at).
+_LISTING_COLUMNS = (("owner_id", "TEXT"), ("created_at", "TEXT"), ("updated_at", "TEXT"))
+_LISTING_INDEX = "CREATE INDEX IF NOT EXISTS aggregates_by_owner ON aggregates (owner_id, updated_at DESC, id DESC)"
+
 
 def _ts(value: datetime) -> str:
     """Fixed-width UTC text, so SQL string comparison and ORDER BY agree with time order."""
@@ -58,8 +72,20 @@ class SqliteStore:
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._before_commit: list[Callable[[], Awaitable[object]]] = []
         self._in_hook = False
+
+    def _migrate(self) -> None:
+        have = {row[1] for row in self._conn.execute("PRAGMA table_info(aggregates)")}
+        for name, kind in _LISTING_COLUMNS:
+            if name not in have:
+                try:
+                    self._conn.execute(f"ALTER TABLE aggregates ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError:  # another process added it between our check and the ALTER
+                    if name not in {row[1] for row in self._conn.execute("PRAGMA table_info(aggregates)")}:
+                        raise
+        self._conn.execute(_LISTING_INDEX)
 
     def close(self) -> None:
         with self._lock:
@@ -87,6 +113,16 @@ class SqliteStore:
 
     async def history(self, aggregate_id: str, item_id: str | None = None) -> list[Frame]:
         return await self._run(self._history, aggregate_id, item_id)
+
+    # --- ListingStore port ------------------------------------------------------------------------
+
+    async def list_owned(
+        self, owner_id: str, types: Sequence[str], *, limit: int, after: ListPosition | None = None
+    ) -> list[ListedAggregate]:
+        return await self._run(self._list_owned, owner_id, list(types), limit, after)
+
+    async def backfill_listing(self) -> ListingBackfill:
+        return await self._run(self._backfill_listing)
 
     # --- OutboxStore port -------------------------------------------------------------------------
 
@@ -164,11 +200,14 @@ class SqliteStore:
                     f"aggregate {c.aggregate_id} is at version {current}, expected {c.expected_version}",
                     current_version=current,
                 )
+            at = _ts(c.at) if c.at is not None else None
+            # owner_id and created_at are written only by the insert; the conflict branch leaves them alone.
             conn.execute(
-                "INSERT INTO aggregates (id, type, scope_id, version, state) VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO aggregates (id, type, scope_id, version, state, owner_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET type=excluded.type, scope_id=excluded.scope_id, "
-                "version=excluded.version, state=excluded.state",
-                (c.aggregate_id, c.aggregate_type, c.scope_id, c.new_version, json.dumps(c.state)),
+                "version=excluded.version, state=excluded.state, updated_at=excluded.updated_at",
+                (c.aggregate_id, c.aggregate_type, c.scope_id, c.new_version, json.dumps(c.state), c.owner_id, at, at),
             )
             for frame in c.frames:
                 conn.execute(
@@ -201,6 +240,71 @@ class SqliteStore:
             conn.execute("ROLLBACK")
             raise
         conn.execute("COMMIT")
+
+    def _list_owned(
+        self, owner_id: str, types: list[str], limit: int, after: ListPosition | None
+    ) -> list[ListedAggregate]:
+        if not types:
+            return []
+        marks = ",".join("?" * len(types))
+        sql = (
+            "SELECT id, type, scope_id, version, state, created_at, updated_at FROM aggregates "
+            f"WHERE owner_id = ? AND type IN ({marks}) AND created_at IS NOT NULL AND updated_at IS NOT NULL"
+        )
+        params: list = [owner_id, *types]
+        if after is not None:
+            sql += " AND (updated_at < ? OR (updated_at = ? AND id < ?))"
+            params += [_ts(after.updated_at), _ts(after.updated_at), after.id]
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params.append(limit)
+        return [
+            ListedAggregate(
+                id=row[0],
+                type=row[1],
+                scope_id=row[2],
+                version=row[3],
+                state=json.loads(row[4]),
+                created_at=datetime.fromisoformat(row[5]),
+                updated_at=datetime.fromisoformat(row[6]),
+            )
+            for row in self._conn.execute(sql, params).fetchall()
+        ]
+
+    def _first_last_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        def one(order: str) -> Frame | None:
+            row = self._conn.execute(
+                f"SELECT json FROM frames WHERE aggregate_id = ? ORDER BY version {order}, seq {order} LIMIT 1",
+                (aggregate_id,),
+            ).fetchone()
+            return None if row is None else FRAME_LIST.validate_json("[" + row[0] + "]")[0]
+
+        return one("ASC"), one("DESC")
+
+    def _backfill_listing(self) -> ListingBackfill:
+        updated, skipped, last_id = 0, [], ""
+        while True:
+            ids = [
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT id FROM aggregates WHERE owner_id IS NULL AND id > ? ORDER BY id LIMIT ?",
+                    (last_id, BACKFILL_BATCH),
+                )
+            ]
+            if not ids:
+                return ListingBackfill(updated=updated, skipped=skipped)
+            last_id = ids[-1]
+            for aggregate_id in ids:
+                fields = legacy_fields(*self._first_last_frames(aggregate_id))
+                if fields is None:
+                    skipped.append(aggregate_id)
+                    continue
+                owner, created, last = fields
+                cursor = self._conn.execute(
+                    "UPDATE aggregates SET owner_id = ?, created_at = ?, updated_at = COALESCE(updated_at, ?) "
+                    "WHERE id = ? AND owner_id IS NULL",
+                    (owner, _ts(created), _ts(last), aggregate_id),
+                )
+                updated += cursor.rowcount
 
     def _claim_outbox(self, now: datetime, limit: int, lease: timedelta) -> list[OutboxEntry]:
         conn = self._conn

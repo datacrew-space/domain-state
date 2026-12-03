@@ -133,6 +133,17 @@ class TurnLockNotInspectableError(TypeError):
     `holder`). A configuration error, not a request failure, so it is not a `DomainError`."""
 
 
+class ListingNotSupportedError(TypeError):
+    """Listing was asked of a service whose store does not implement `ListingStore` (a plugin written before
+    listing existed). A configuration error, not a request failure, so it is not a `DomainError`; the router
+    raises it when it is built, so the app fails at startup rather than on the first list."""
+
+
+class NotListableError(ValueError):
+    """`DomainService.list_own` was asked of an aggregate type that never declared `listable(...)`. Listing is opt-in
+    per type, so a private kind (a per-user draft) is never listable by default. A caller bug, not a request failure."""
+
+
 class GuardFailedError(DomainError):
     """Raised by a guard's check. The service fills `guard` with the guard's name when the check left it blank."""
 

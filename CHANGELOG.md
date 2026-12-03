@@ -29,6 +29,17 @@
 
 ### Added
 
+- Listing a caller's own aggregates: `AggregateType.listable(summary=, summary_model=)` opts a type in, then
+  `DomainService.list_own(type, principal, limit=, cursor=)` and `GET /{path}` return the verified caller's own aggregates,
+  newest activity first, in capped pages with an opaque cursor that cannot be used by another caller. A row is `id`, `kind`,
+  `created_at`, `updated_at` and the app's small `summary`, never the state. A type that does not declare it (a private
+  per-user draft) is never listable. New optional port `ListingStore` (`list_owned`, `backfill_listing`), implemented by the
+  memory, sqlite, postgres and mongo stores; `Commit` gained optional `owner_id` and `at`. A store without the port fails
+  with `ListingNotSupportedError` (at `build_router` time for a listable type), and a type without the declaration with
+  `NotListableError`. See docs/design.md, "Listing a caller's own aggregates".
+  **Upgrade:** sqlite and postgres add their columns and index on open. For MongoDB run `MongoStore.setup()` once (adds
+  one index; `open()` still accepts the old database). Then, once per database, `await service.backfill_listing()` so
+  aggregates written before this release appear; the report names any it could not place.
 - `MongoStore` and `MongoSettings` (`domain_state.stores.mongo`, extra `domain-state[mongo]`): `Store` and `OutboxStore` on MongoDB via pymongo's `AsyncMongoClient`, one transaction per commit, a named refusal of servers without transactions, explicit `setup()` for the unique indexes, a deadline on every call, and connection details kept out of logs and errors. See docs/design.md, "Mongo store decisions" (#60).
 - `python -m agent_kit.instantiate` (script `agent-kit-new`) and the server template it copies (#48): a domain-state app with an
   agent chosen by configuration, identity behind a port (`APP_AUTH` required: the `local` development issuer, Host-checked, or the optional `dc-auth` extra),

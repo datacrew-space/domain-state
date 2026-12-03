@@ -29,7 +29,7 @@ from domain_state.fastapi.errors import ERROR_RESPONSES_READ, ERROR_RESPONSES_WR
 from domain_state.fastapi.openapi import EXTENSION, check_unique, operation_id
 from domain_state.frames import Changes, Frame
 from domain_state.model import Item, Verdict
-from domain_state.ops import ItemRead, MutationResult, Op, OpContext, ReadResult
+from domain_state.ops import ItemRead, ListPage, ListRow, MutationResult, Op, OpContext, ReadResult
 from domain_state.patch import make_create_model, make_patch_model
 from domain_state.service import DomainService
 from domain_state.types import Concurrency, Principal
@@ -237,6 +237,8 @@ class _Builder:
         if self.turn_routes and "turn" in at.collections:
             raise ValueError(f"collection 'turn' on {at.name} clashes with the turn routes; rename it")
         self.reads(at)
+        if at.is_listable:
+            self.list_route(at)
         self.root_mutations(at)
         if self.turn_routes:
             self.turn_routes_for(at)
@@ -307,6 +309,40 @@ class _Builder:
 
         for view in at.views.values():
             self.view_route(at, view.name, view.compute)
+
+    def list_route(self, at: AggregateType) -> None:
+        """`GET /{path}`: the caller's own aggregates of this type, only for a type that declared `listable()`."""
+        service, principal_t, name = self.service, self.principal, at.name
+        noun = at.cls.__name__
+        row_model = create_model(
+            f"{noun}ListRow", __base__=ListRow, summary=(at.list_summary_model or dict[str, Any], ...)
+        )
+        page_model = create_model(
+            f"{noun}ListPage",
+            __base__=ListPage,
+            items=(list[row_model], ...),  # type: ignore[valid-type]
+        )
+
+        async def list_own(
+            principal: principal_t,
+            limit: Annotated[
+                int | None,
+                Query(ge=1, description="Rows per page; capped by the server (the cap applies silently)."),
+            ] = None,
+            cursor: Annotated[
+                str | None,
+                Query(description="The next_cursor of the previous page. Opaque; only yours, for this list."),
+            ] = None,
+        ) -> Any:
+            return await service.list_own(name, principal, limit=limit, cursor=cursor)
+
+        self.add(
+            at, "GET", f"/{at.path}", list_own, verb="list", target=name, response_model=page_model, write=False,
+            summary=f"List your own {name}s, newest activity first, one page at a time.",
+            description=f"Only aggregates you created, found by your verified user id. Rows carry id, kind, created_at, "
+            f"updated_at and a small summary, never the {name}'s state. Follow next_cursor until it is null.",
+            extension={"op": "list"},
+        )  # fmt: skip
 
     def view_route(self, at: AggregateType, view_name: str, compute: Callable[..., Any]) -> None:
         service, principal_t, name = self.service, self.principal, at.name
@@ -762,10 +798,13 @@ def build_router(
     `Principal`; the library never builds one. `turn_routes=True` adds `POST`/`DELETE /{ts}/{id}/turn`
     (R17b). `scope_dependency`, a FastAPI dependency returning the scope id (from a path prefix, a header or
     the credential), replaces the create body's `scope_id`; the Authorizer still decides (R23). Raises ValueError at build time if two operations would share an operation id or a verb name
-    would shadow a generated route.
+    would shadow a generated route, and `ListingNotSupportedError` if a type declared `listable()` but the service's
+    store cannot list (each listable type gets `GET /{path}`).
     """
     if service.domain is not domain:
         raise ValueError("service was built for a different domain")
+    if any(at.is_listable for at in domain.types.values()):
+        service.require_listing()
     builder = _Builder(
         domain, service, principal_dependency, turn_routes=turn_routes, scope_dependency=scope_dependency
     )

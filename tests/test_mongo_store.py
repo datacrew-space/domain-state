@@ -55,7 +55,7 @@ from tests.mongo_support import (
     needs_mongo,
     settings_for,
 )
-from tests.test_store_contract import ACTOR, NOW, _commit, _create_with_record, _entry, _frame
+from tests.test_store_contract import ACTOR, NOW, _commit, _create_with_record, _entry, _frame, _listed_commit
 
 SECRET = "not-a-real-password"  # pragma: allowlist secret
 UNREACHABLE = f"mongodb://svc-user:{SECRET}@127.0.0.1:1/?directConnection=true"
@@ -837,3 +837,31 @@ async def test_wrong_credentials_are_a_named_error_that_does_not_echo_either_pas
         await store.close()
     rendered = str(caught.value) + repr(caught.value)
     assert wrong not in rendered and parts.password not in rendered and "ci_app" not in rendered
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_a_database_without_the_listing_index_still_opens_and_names_the_setup_step_for_listing():
+    async with mongo_store() as store:
+        await store.commit(_listed_commit("a", "u1", 1))
+        db = (await store.open())[store._settings.database]
+        await db["aggregates"].drop_index("aggregates_by_owner")
+        store._listing_ready = False
+        await store.open()
+        assert (await store.load("a")).version == 1  # everything but listing works on the old shape
+        with pytest.raises(MongoNotSetUpError, match="setup"):
+            await store.list_owned("u1", ["thing"], limit=10)
+        with pytest.raises(MongoNotSetUpError, match="setup"):
+            await store.backfill_listing()
+        await store.setup()
+        assert [r.id for r in await store.list_owned("u1", ["thing"], limit=10)] == ["a"]
+
+
+@needs_mongo
+@pytest.mark.mongo
+async def test_listing_refuses_a_filter_that_is_not_a_plain_string():
+    async with mongo_store() as store:
+        with pytest.raises(InvalidStoreKeyError):
+            await store.list_owned({"$ne": None}, ["thing"], limit=10)  # type: ignore[arg-type]
+        with pytest.raises(InvalidStoreKeyError):
+            await store.list_owned("u1", [{"$ne": None}], limit=10)  # type: ignore[list-item]

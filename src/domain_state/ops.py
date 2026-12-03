@@ -7,6 +7,7 @@ Item ids may be batch aliases (`$name`) inside a batch; the service resolves the
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -150,6 +151,24 @@ class ItemRead(BaseModel):
     version: int
     collection: str
     item: dict[str, Any]
+
+
+class ListRow(BaseModel):
+    """One row of a caller's own list: no state and no items, only what the app declared in `listable(summary=...)`."""
+
+    id: str
+    kind: str
+    created_at: datetime
+    updated_at: datetime
+    summary: dict[str, Any]
+
+
+class ListPage(BaseModel):
+    """A page of `ListRow`s, newest activity first. `next_cursor` is None on the last page; otherwise send it back as
+    `cursor` to continue. It is opaque and good only for the caller and kind it was issued to."""
+
+    items: list[ListRow]
+    next_cursor: str | None = None
 
 
 class ViewResult(BaseModel):
