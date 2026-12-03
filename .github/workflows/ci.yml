@@ -209,6 +209,8 @@ jobs:
       # on 4.13 to 4.16 it re-runs a failing commit for 120 s whatever the deadline (the floor run hung there).
       - name: Mongo cases on the declared pymongo floor
         run: |
+          # Without this, tee's exit code would hide a failing pytest.
+          set -o pipefail
           pip install "pymongo==4.17.0"
           python -c "import pymongo; assert pymongo.version == '4.17.0', pymongo.version"
           # Streamed (not captured) and bounded, so a hang shows which test it is in.
