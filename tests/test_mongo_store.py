@@ -50,6 +50,7 @@ from tests.mongo_support import (
     REQUIRED,
     STANDALONE_URI,
     URI,
+    end_open_transactions,
     failpoint,
     fresh_database,
     mongo_store,
@@ -588,6 +589,7 @@ async def test_a_commit_whose_result_is_unknown_says_so_within_the_deadline_and_
                 await store.commit(_commit(None, 1, op_id="k"))
             assert time.monotonic() - started < 2.5 + SLACK
         assert_no_connection_details(caught.value)
+        await end_open_transactions()
         landed = await store.load("a1")
         frames = await store.history("a1")
         record = await store.get_op_record("a1", "k", NOW)
@@ -608,6 +610,7 @@ async def test_a_commit_that_outlasts_the_deadline_is_unknown_never_a_failure():
             assert time.monotonic() - started < 1.5 + SLACK
         assert_no_connection_details(caught.value)
         await asyncio.sleep(3)
+        await end_open_transactions()
         landed = await store.load("a1")
         frames = await store.history("a1")
         record = await store.get_op_record("a1", "k", NOW)
@@ -630,6 +633,7 @@ async def test_a_commit_that_fails_its_write_concern_is_unknown_not_a_failure():
             with pytest.raises(MongoCommitUnknownError):
                 await store.commit(_commit(None, 1, op_id="k"))
             assert time.monotonic() - started < 2.5 + SLACK
+        await end_open_transactions()
 
 
 # --- the driver error never rides along (no server needed) -------------------------------------------------

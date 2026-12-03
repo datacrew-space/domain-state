@@ -158,7 +158,9 @@ class MongoAuthorizationError(MongoStoreError):
 class MongoCommitUnknownError(MongoStoreError):
     """The connection or the deadline failed while the transaction was committing, so the commit may or may not
     have been applied. Do not assume either: read the aggregate (or replay the same `op_id`, which is refused if
-    the first attempt landed) before writing again."""
+    the first attempt landed) before writing again. If it did not land, the server may hold the abandoned
+    transaction's locks until it expires (`transactionLifetimeLimitSeconds`, 60 s by default), so a replay in
+    that window can run out of time (`MongoConnectionError`) and is worth repeating."""
 
 
 class MongoOperationError(MongoStoreError):
