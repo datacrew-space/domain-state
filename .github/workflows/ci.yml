@@ -57,7 +57,9 @@ jobs:
 
   test:
     needs: runner
-    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
+    # Hosted ubuntu-latest is now 26.04, which the MongoDB step below has no pinned tarball for, so hosted runs
+    # use 24.04. Lift this once a pinned tarball for a newer Ubuntu is added to that step.
+    runs-on: ${{ needs.runner.outputs.runs-on == '"ubuntu-latest"' && 'ubuntu-24.04' || fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 20
 
     env:
