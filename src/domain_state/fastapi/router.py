@@ -315,7 +315,7 @@ class _Builder:
         service, principal_t, name = self.service, self.principal, at.name
         noun = at.cls.__name__
         row_model = create_model(
-            f"{noun}ListRow", __base__=ListRow, summary=(at.list_summary_model or dict[str, Any], ...)
+            f"{noun}ListRow", __base__=ListRow, summary=((at.list_summary_model or dict[str, Any]) | None, ...)
         )
         page_model = create_model(
             f"{noun}ListPage",

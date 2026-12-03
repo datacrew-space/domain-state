@@ -65,7 +65,7 @@ from domain_state.ports import (
     OutboxEntry,
     StoredAggregate,
 )
-from domain_state.stores._listing import BACKFILL_BATCH, legacy_fields
+from domain_state.stores._listing import run_backfill
 
 _T = TypeVar("_T")
 
@@ -503,39 +503,38 @@ class MongoStore:
     @_mapped
     async def backfill_listing(self) -> ListingBackfill:
         await self._check_listing_index()
-        aggregates, frames = await self._col(AGGREGATES), await self._col(FRAMES)
-        updated, skipped, last_id = 0, [], ""
-        while True:
-            ids = [
-                doc["_id"]
-                async for doc in aggregates.find({"owner_id": None, "_id": {"$gt": last_id}}, {"_id": 1})
-                .sort("_id", 1)
-                .limit(BACKFILL_BATCH)
-            ]
-            if not ids:
-                return ListingBackfill(updated=updated, skipped=skipped)
-            last_id = ids[-1]
-            for aggregate_id in ids:
-                edges = []
-                for direction in (1, -1):
-                    doc = await frames.find_one(
-                        {"aggregate_id": aggregate_id}, sort=[("version", direction), ("seq", direction)]
-                    )
-                    edges.append(None if doc is None else self._decode([doc])[0])
-                fields = legacy_fields(*edges)
-                if fields is None:
-                    skipped.append(aggregate_id)
-                    continue
-                owner, created, last = fields
-                # updated_at first, so a crash between the two writes is repaired by the next run (the row is
-                # still un-owned and is picked up again).
-                await aggregates.update_one(
-                    {"_id": aggregate_id, "updated_at": None}, {"$set": {"updated_at": _ts(last)}}
-                )
-                result = await aggregates.update_one(
-                    {"_id": aggregate_id, "owner_id": None}, {"$set": {"owner_id": owner, "created_at": _ts(created)}}
-                )
-                updated += result.modified_count
+        return await run_backfill(self)
+
+    @_mapped
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
+        query = {"owner_id": None, "listing_checked": None, "_id": {"$gt": _text("after_id", after_id)}}
+        found = (await self._col(AGGREGATES)).find(query, {"_id": 1}).sort("_id", 1).limit(int(limit))
+        return [doc["_id"] async for doc in found]
+
+    @_mapped
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        frames = await self._col(FRAMES)
+        edges = []
+        for direction in (1, -1):
+            doc = await frames.find_one(
+                {"aggregate_id": _text("aggregate_id", aggregate_id)}, sort=[("version", direction), ("seq", direction)]
+            )
+            edges.append(None if doc is None else self._decode([doc])[0])
+        return edges[0], edges[1]
+
+    @_mapped
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        aggregates = await self._col(AGGREGATES)
+        unplaced = {"_id": _text("aggregate_id", aggregate_id), "owner_id": None, "listing_checked": None}
+        if fields is None:
+            result = await aggregates.update_one(unplaced, {"$set": {"listing_checked": True}})
+            return result.modified_count == 1
+        owner, created, last = fields
+        # updated_at first, so a crash between the two writes is repaired by the next run (the row is still
+        # un-owned and is picked up again).
+        await aggregates.update_one({"_id": aggregate_id, "updated_at": None}, {"$set": {"updated_at": _ts(last)}})
+        result = await aggregates.update_one(unplaced, {"$set": {"owner_id": owner, "created_at": _ts(created)}})
+        return result.modified_count == 1
 
     @_mapped
     async def get_op_record(self, key: str, op_id: str, now: datetime) -> OpRecord | None:
@@ -776,14 +775,21 @@ class MongoStore:
             "scope_id": c.scope_id,
             "version": c.new_version,
             "state": _dump(c.state),
-            "updated_at": _opt_ts(c.at),
         }
+        if c.at is not None:  # a commit with no time leaves updated_at where it was
+            doc["updated_at"] = _ts(c.at)
         if c.expected_version is None:
             if await col.find_one({"_id": c.aggregate_id}, session=session) is None:
                 try:
                     # owner_id and created_at are written here only; later commits $set `doc`, which has neither.
                     await col.insert_one(
-                        {"_id": c.aggregate_id, **doc, "owner_id": c.owner_id, "created_at": _opt_ts(c.at)},
+                        {
+                            "_id": c.aggregate_id,
+                            **doc,
+                            "updated_at": _opt_ts(c.at),
+                            "owner_id": c.owner_id,
+                            "created_at": _opt_ts(c.at),
+                        },
                         session=session,
                     )
                 except DuplicateKeyError:

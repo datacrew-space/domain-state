@@ -32,7 +32,7 @@ from domain_state.ports import (
     OutboxEntry,
     StoredAggregate,
 )
-from domain_state.stores._listing import BACKFILL_BATCH, legacy_fields
+from domain_state.stores._listing import run_backfill
 
 _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
@@ -59,9 +59,18 @@ CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
 """
 _LISTING_INDEX = "CREATE INDEX IF NOT EXISTS aggregates_by_owner ON aggregates (owner_id, updated_at DESC, id DESC)"
 # Listing columns for a database made by an earlier version. They are added only when missing (`ADD COLUMN IF NOT
-# EXISTS` would take an exclusive table lock on every start), nullable so the change is instant, and the index
-# is created after them.
-_LISTING_COLUMNS = (("owner_id", "TEXT"), ("created_at", "TIMESTAMPTZ"), ("updated_at", "TIMESTAMPTZ"))
+# EXISTS` would take an exclusive table lock on every start), nullable so the change is instant. The index is
+# created only when `pg_indexes` does not list it: `CREATE INDEX IF NOT EXISTS` takes a lock on the table before it
+# notices the index exists, so running it on every start would block writes for no reason. The first start after
+# an upgrade does build it (not concurrently, under the schema advisory lock), which blocks writes to `aggregates`
+# for the time that takes; on a large table create it beforehand with `CREATE INDEX CONCURRENTLY`.
+_LISTING_COLUMNS = (
+    ("owner_id", "TEXT"),
+    ("created_at", "TIMESTAMPTZ"),
+    ("updated_at", "TIMESTAMPTZ"),
+    ("listing_checked", "BOOLEAN"),  # true once a backfill found no owner to give: it is not looked at again
+)
+_LISTING_INDEX_NAME = "aggregates_by_owner"
 
 _SCHEMA_LOCK = 0x646F6D7374  # pg_advisory_xact_lock key serialising concurrent ensure_schema calls
 
@@ -92,7 +101,13 @@ async def ensure_schema(conn: asyncpg.Connection, schema: str | None = None) -> 
         for name, kind in _LISTING_COLUMNS:
             if name not in have:
                 await conn.execute(f"ALTER TABLE aggregates ADD COLUMN {name} {kind}")
-        await conn.execute(_LISTING_INDEX)
+        indexed = await conn.fetchval(
+            "SELECT true FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'aggregates' "
+            "AND indexname = $1",
+            _LISTING_INDEX_NAME,
+        )
+        if not indexed:
+            await conn.execute(_LISTING_INDEX)
 
 
 class PostgresStore:
@@ -238,38 +253,42 @@ class PostgresStore:
         ]
 
     async def backfill_listing(self) -> ListingBackfill:
+        return await run_backfill(self)
+
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
         pool = await self.open()
-        updated, skipped, last_id = 0, [], ""
-        while True:
-            ids = [
-                row["id"]
-                for row in await pool.fetch(
-                    "SELECT id FROM aggregates WHERE owner_id IS NULL AND id > $1 ORDER BY id LIMIT $2",
-                    last_id,
-                    BACKFILL_BATCH,
-                )
-            ]
-            if not ids:
-                return ListingBackfill(updated=updated, skipped=skipped)
-            last_id = ids[-1]
-            for aggregate_id in ids:
-                async with pool.acquire() as conn:
-                    first = await self._edge_frame(conn, aggregate_id, "ASC")
-                    last = await self._edge_frame(conn, aggregate_id, "DESC")
-                    fields = legacy_fields(first, last)
-                    if fields is None:
-                        skipped.append(aggregate_id)
-                        continue
-                    owner, created, last_at = fields
-                    status = await conn.execute(
-                        "UPDATE aggregates SET owner_id = $2, created_at = $3, updated_at = COALESCE(updated_at, $4) "
-                        "WHERE id = $1 AND owner_id IS NULL",
-                        aggregate_id,
-                        owner,
-                        created,
-                        last_at,
-                    )
-                    updated += int(status.rsplit(" ", 1)[1])
+        rows = await pool.fetch(
+            "SELECT id FROM aggregates WHERE owner_id IS NULL AND listing_checked IS NULL AND id > $1 "
+            "ORDER BY id LIMIT $2",
+            after_id,
+            limit,
+        )
+        return [row["id"] for row in rows]
+
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        pool = await self.open()
+        async with pool.acquire() as conn:
+            return await self._edge_frame(conn, aggregate_id, "ASC"), await self._edge_frame(conn, aggregate_id, "DESC")
+
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        pool = await self.open()
+        if fields is None:
+            status = await pool.execute(
+                "UPDATE aggregates SET listing_checked = true "
+                "WHERE id = $1 AND owner_id IS NULL AND listing_checked IS NULL",
+                aggregate_id,
+            )
+        else:
+            owner, created, last = fields
+            status = await pool.execute(
+                "UPDATE aggregates SET owner_id = $2, created_at = $3, updated_at = COALESCE(updated_at, $4) "
+                "WHERE id = $1 AND owner_id IS NULL AND listing_checked IS NULL",
+                aggregate_id,
+                owner,
+                created,
+                last,
+            )
+        return status.endswith(" 1")
 
     @staticmethod
     async def _edge_frame(conn: asyncpg.Connection, aggregate_id: str, order: str) -> Frame | None:
@@ -388,7 +407,8 @@ class PostgresStore:
             )
         else:
             landed = await conn.fetchval(
-                "UPDATE aggregates SET type = $2, scope_id = $3, version = $4, state = $5::jsonb, updated_at = $7 "
+                "UPDATE aggregates SET type = $2, scope_id = $3, version = $4, state = $5::jsonb, "
+                "updated_at = COALESCE($7, updated_at) "
                 "WHERE id = $1 AND version = $6 RETURNING true",
                 c.aggregate_id,
                 c.aggregate_type,

@@ -8,6 +8,7 @@ catches a DomainError except to retry a commutative CAS loss (D2) or to name a f
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -16,7 +17,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
-from domain_state._listing import decode_cursor, encode_cursor, summarize
+from domain_state._listing import ListSummaryError, ListSummaryWarning, decode_cursor, encode_cursor, summarize
 from domain_state.definition import AggregateType, Domain, OutlineExtrasError
 from domain_state.errors import (
     DomainError,
@@ -733,13 +734,22 @@ class DomainService:
             ):
                 continue
             state = at.cls.upcast(row.state)
+            try:
+                summary = summarize(at.list_summary, state)
+            except ListSummaryError as err:
+                # One bad row must not fail the page for its owner on every visit: it is listed with no summary
+                # and a `ListSummaryWarning` names it (the repository's ruff base bans the standard logger).
+                warnings.warn(
+                    f"list summary left out for {type_name} {row.id}: {err}", ListSummaryWarning, stacklevel=2
+                )
+                summary = None
             items.append(
                 ListRow(
                     id=row.id,
                     kind=type_name,
                     created_at=row.created_at,
                     updated_at=row.updated_at,
-                    summary=summarize(at.list_summary, state),
+                    summary=summary,
                 )
             )
         next_cursor = None

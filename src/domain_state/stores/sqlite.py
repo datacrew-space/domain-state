@@ -30,7 +30,7 @@ from domain_state.ports import (
     OutboxEntry,
     StoredAggregate,
 )
-from domain_state.stores._listing import BACKFILL_BATCH, legacy_fields
+from domain_state.stores._listing import run_backfill
 
 T = TypeVar("T")
 
@@ -56,7 +56,12 @@ CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (created_at, id);
 
 # Listing columns, added to `aggregates` by `_migrate` so a file made by an earlier version opens unchanged: they
 # are NULL until the aggregate is next written (updated_at) or `backfill_listing` runs (owner_id, created_at).
-_LISTING_COLUMNS = (("owner_id", "TEXT"), ("created_at", "TEXT"), ("updated_at", "TEXT"))
+_LISTING_COLUMNS = (
+    ("owner_id", "TEXT"),
+    ("created_at", "TEXT"),
+    ("updated_at", "TEXT"),
+    ("listing_checked", "INTEGER"),  # 1 once a backfill found no owner to give: it is not looked at again
+)
 _LISTING_INDEX = "CREATE INDEX IF NOT EXISTS aggregates_by_owner ON aggregates (owner_id, updated_at DESC, id DESC)"
 
 
@@ -122,7 +127,16 @@ class SqliteStore:
         return await self._run(self._list_owned, owner_id, list(types), limit, after)
 
     async def backfill_listing(self) -> ListingBackfill:
-        return await self._run(self._backfill_listing)
+        return await run_backfill(self)
+
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
+        return await self._run(self._unplaced_ids, after_id, limit)
+
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        return await self._run(self._first_last_frames, aggregate_id)
+
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        return await self._run(self._place, aggregate_id, fields)
 
     # --- OutboxStore port -------------------------------------------------------------------------
 
@@ -206,7 +220,8 @@ class SqliteStore:
                 "INSERT INTO aggregates (id, type, scope_id, version, state, owner_id, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET type=excluded.type, scope_id=excluded.scope_id, "
-                "version=excluded.version, state=excluded.state, updated_at=excluded.updated_at",
+                "version=excluded.version, state=excluded.state, "
+                "updated_at=COALESCE(excluded.updated_at, updated_at)",
                 (c.aggregate_id, c.aggregate_type, c.scope_id, c.new_version, json.dumps(c.state), c.owner_id, at, at),
             )
             for frame in c.frames:
@@ -280,31 +295,25 @@ class SqliteStore:
 
         return one("ASC"), one("DESC")
 
-    def _backfill_listing(self) -> ListingBackfill:
-        updated, skipped, last_id = 0, [], ""
-        while True:
-            ids = [
-                row[0]
-                for row in self._conn.execute(
-                    "SELECT id FROM aggregates WHERE owner_id IS NULL AND id > ? ORDER BY id LIMIT ?",
-                    (last_id, BACKFILL_BATCH),
-                )
-            ]
-            if not ids:
-                return ListingBackfill(updated=updated, skipped=skipped)
-            last_id = ids[-1]
-            for aggregate_id in ids:
-                fields = legacy_fields(*self._first_last_frames(aggregate_id))
-                if fields is None:
-                    skipped.append(aggregate_id)
-                    continue
-                owner, created, last = fields
-                cursor = self._conn.execute(
-                    "UPDATE aggregates SET owner_id = ?, created_at = ?, updated_at = COALESCE(updated_at, ?) "
-                    "WHERE id = ? AND owner_id IS NULL",
-                    (owner, _ts(created), _ts(last), aggregate_id),
-                )
-                updated += cursor.rowcount
+    def _unplaced_ids(self, after_id: str, limit: int) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT id FROM aggregates WHERE owner_id IS NULL AND listing_checked IS NULL AND id > ? "
+            "ORDER BY id LIMIT ?",
+            (after_id, limit),
+        )
+        return [row[0] for row in rows]
+
+    def _place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        if fields is None:
+            sql, params = "SET listing_checked = 1", (aggregate_id,)
+        else:
+            owner, created, last = fields
+            sql = "SET owner_id = ?, created_at = ?, updated_at = COALESCE(updated_at, ?)"
+            params = (owner, _ts(created), _ts(last), aggregate_id)
+        cursor = self._conn.execute(
+            f"UPDATE aggregates {sql} WHERE id = ? AND owner_id IS NULL AND listing_checked IS NULL", params
+        )
+        return cursor.rowcount == 1
 
     def _claim_outbox(self, now: datetime, limit: int, lease: timedelta) -> list[OutboxEntry]:
         conn = self._conn

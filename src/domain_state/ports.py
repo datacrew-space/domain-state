@@ -135,11 +135,13 @@ class ListPosition(BaseModel):
 
 
 class ListingBackfill(BaseModel):
-    """What `ListingStore.backfill_listing` did: how many rows it gave an owner, and the ids it could not (no
-    creation frame left, or created by something other than a person)."""
+    """What `ListingStore.backfill_listing` did: how many rows it gave an owner, how many it could not place (no
+    creation frame left, or created by something other than a person) and the first few of those ids. A row it
+    could not place is marked, so a later run does not look at it again and does not count it again."""
 
     updated: int
-    skipped: list[str] = Field(default_factory=list)
+    skipped: int = 0
+    skipped_sample: list[str] = Field(default_factory=list)
 
 
 @runtime_checkable
@@ -161,7 +163,8 @@ class ListingStore(Protocol):
     async def backfill_listing(self) -> ListingBackfill:
         """For aggregates written before listing existed (no owner): set owner, `created_at` and, if unset,
         `updated_at` from the aggregate's creation frame, when a person created it. Repeatable and safe to run
-        beside live writes; rows that already have an owner are left alone."""
+        beside live writes: it works in batches and holds no store-wide lock across them. Rows that already have an
+        owner are left alone, and rows that cannot be placed are marked so that a rerun skips them."""
         ...
 
 

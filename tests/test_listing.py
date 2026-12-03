@@ -13,7 +13,7 @@ from datetime import timedelta
 
 import pytest
 
-from domain_state._listing import _binding
+from domain_state._listing import ListSummaryWarning, _binding
 from domain_state.errors import ListingNotSupportedError, NotListableError, ValidationFailedError
 from domain_state.frames import AggregateCreated
 from domain_state.ops import OpContext
@@ -224,7 +224,9 @@ async def test_a_database_made_before_listing_appears_after_the_documented_backf
 async def test_a_row_whose_summary_cannot_be_built_is_listed_without_one_and_the_rest_still_list(grill, clock):
     fine = await make(grill, clock, OWNER, "fine", kind="report")
     huge = await make(grill, clock, OWNER, "x" * 3000, kind="report")
-    rows = {r.id: r for r in (await grill.list_own("report", OWNER)).items}
+    with pytest.warns(ListSummaryWarning, match=huge):
+        page = await grill.list_own("report", OWNER)
+    rows = {r.id: r for r in page.items}
     assert set(rows) == {fine, huge}
     assert rows[fine].summary == {"body": "fine"}
     assert rows[huge].summary is None

@@ -160,7 +160,8 @@ class ListRow(BaseModel):
     kind: str
     created_at: datetime
     updated_at: datetime
-    summary: dict[str, Any]
+    summary: dict[str, Any] | None
+    """The app's labels for the row; None when the app's summary hook failed or was over its size cap for it."""
 
 
 class ListPage(BaseModel):

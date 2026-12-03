@@ -23,7 +23,7 @@ from domain_state.ports import (
     OutboxEntry,
     StoredAggregate,
 )
-from domain_state.stores._listing import legacy_fields
+from domain_state.stores._listing import run_backfill
 
 
 @dataclass
@@ -31,6 +31,7 @@ class _Listing:
     owner_id: str | None
     created_at: datetime | None
     updated_at: datetime | None
+    checked: bool = False
 
 
 class InMemoryStore:
@@ -79,7 +80,7 @@ class InMemoryStore:
             )
             if current is None:
                 self._listing[commit.aggregate_id] = _Listing(commit.owner_id, commit.at, commit.at)
-            else:
+            elif commit.at is not None:
                 self._listing[commit.aggregate_id].updated_at = commit.at
             self._frames.setdefault(commit.aggregate_id, []).extend(commit.frames)
             if record is not None:
@@ -150,20 +151,29 @@ class InMemoryStore:
             return found[:limit]
 
     async def backfill_listing(self) -> ListingBackfill:
+        return await run_backfill(self)
+
+    async def unplaced_ids(self, after_id: str, limit: int) -> list[str]:
         async with self._lock:
-            updated, skipped = 0, []
-            for aggregate_id, meta in self._listing.items():
-                if meta.owner_id is not None:
-                    continue
-                frames = self._frames.get(aggregate_id, [])
-                fields = legacy_fields(frames[0] if frames else None, frames[-1] if frames else None)
-                if fields is None:
-                    skipped.append(aggregate_id)
-                    continue
+            ids = sorted(i for i, meta in self._listing.items() if meta.owner_id is None and not meta.checked)
+            return [i for i in ids if i > after_id][:limit]
+
+    async def edge_frames(self, aggregate_id: str) -> tuple[Frame | None, Frame | None]:
+        async with self._lock:
+            frames = self._frames.get(aggregate_id, [])
+            return (frames[0], frames[-1]) if frames else (None, None)
+
+    async def place(self, aggregate_id: str, fields: tuple[str, datetime, datetime] | None) -> bool:
+        async with self._lock:
+            meta = self._listing[aggregate_id]
+            if meta.owner_id is not None or meta.checked:
+                return False
+            if fields is None:
+                meta.checked = True
+            else:
                 meta.owner_id, meta.created_at = fields[0], fields[1]
                 meta.updated_at = meta.updated_at or fields[2]
-                updated += 1
-            return ListingBackfill(updated=updated, skipped=skipped)
+            return True
 
     # --- test hooks -------------------------------------------------------------------------------
 

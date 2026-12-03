@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from domain_state._listing import ListSummaryWarning
 from domain_state.errors import ListingNotSupportedError
 from domain_state.fastapi import build_router
 from domain_state.fastapi.openapi import EXTENSION
@@ -88,7 +89,7 @@ async def test_the_route_is_described_in_the_openapi_document(grill_service):
     assert operation[EXTENSION] == {"aggregate": "session", "op": "list"}
     assert "get" not in schema["paths"].get("/drafts", {})
     row = schema["components"]["schemas"]["SessionListRow"]
-    assert row["properties"]["summary"]["$ref"].endswith("/SessionRow")
+    assert {"$ref": "#/components/schemas/SessionRow"} in row["properties"]["summary"]["anyOf"]
 
 
 async def test_building_the_router_over_a_store_without_listing_fails_early(clock):
@@ -100,6 +101,7 @@ async def test_building_the_router_over_a_store_without_listing_fails_early(cloc
 async def test_a_row_whose_summary_cannot_be_built_comes_back_with_a_null_summary_not_a_500(ghttp, clock):
     await create(ghttp, "owner", "report", {"body": "fine"}, clock)
     await create(ghttp, "owner", "report", {"body": "x" * 3000}, clock)
-    resp = await ghttp.get("/reports", headers=as_("owner"))
+    with pytest.warns(ListSummaryWarning, match="left out"):
+        resp = await ghttp.get("/reports", headers=as_("owner"))
     assert resp.status_code == 200, resp.text
     assert [r["summary"] for r in resp.json()["items"]] == [None, {"body": "fine"}]
