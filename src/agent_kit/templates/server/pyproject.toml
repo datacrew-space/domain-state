@@ -7,13 +7,9 @@ requires-python = ">=3.13"
 dependencies = [
     "__DOMAIN_STATE_REQUIREMENT__",
     "uvicorn>=0.30",
-    "pyjwt[crypto]>=2.8",
 ]
 
 [project.optional-dependencies]
-# Shared sign-on through dc-auth. The default install does not need it: local sign-in works with no account.
-# dc-auth is served from a package index you configure for your own installer (see README, "Identity").
-dc-auth = ["dc-auth>=0.3.1"]
 browser = ["playwright>=1.49"]
 dev = [
     "pytest>=8.3",
@@ -25,11 +21,6 @@ dev = [
 # repeats what it is told. Choose it with APP_AGENT_PLUGIN=echo; the code that loads agents never names it.
 [project.entry-points."agent_kit.agents"]
 echo = "app.echo_agent:build"
-
-# Identity providers, chosen by APP_AUTH. `local` needs nothing; `dc-auth` needs the extra above.
-[project.entry-points."app.identity"]
-local = "app.identity_local:build"
-dc-auth = "app.identity_dcauth:build"
 
 [build-system]
 requires = ["hatchling"]

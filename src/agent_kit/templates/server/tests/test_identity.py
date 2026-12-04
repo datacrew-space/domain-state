@@ -4,18 +4,19 @@ own scope, and the local issuer's token route answers only a caller on this mach
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
-import sys
 import time
 import uuid
 
 import httpx
-import jwt
 import pytest
 
-from app.identity import IdentityConfigError, load_identity
-from app.settings import Settings
 from tests.conftest import OTHER_SCOPE, SCOPE, Running, make_app
+
+# crew-auth accepts an `exp` up to 60 seconds in the past (clock skew), so "expired" must be further back than that.
+EXPIRED_BEYOND_LEEWAY = 120
 
 
 def forged(running: Running, *, headers: dict | None = None, **claims) -> dict[str, str]:
@@ -32,7 +33,7 @@ def forged(running: Running, *, headers: dict | None = None, **claims) -> dict[s
     }
     head = {"kid": issuer.key_id, "typ": "at+jwt", **(headers or {})}
     body = {key: value for key, value in body.items() if value is not None}
-    token = jwt.encode(body, issuer._key, algorithm="RS256", headers=head)  # the test's own issuer's key
+    token = issuer.sign(body, headers=head)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -111,7 +112,7 @@ async def test_no_token_is_a_401(running):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"exp": int(time.time()) - 10},
+        {"exp": int(time.time()) - EXPIRED_BEYOND_LEEWAY},
         {"aud": "someone-elses-audience"},
         {"iss": "https://someone-else.example"},
         {"jti": None},
@@ -143,7 +144,13 @@ async def test_a_tampered_token_is_a_401(running):
 
 
 async def test_an_unsigned_token_is_a_401(running):
-    unsigned = jwt.encode({"sub": "person-a"}, key="", algorithm="none")
+    unsigned = (
+        ".".join(
+            base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=").decode()
+            for part in ({"alg": "none", "typ": "at+jwt"}, {"sub": "person-a"})
+        )
+        + "."
+    )
     assert (await me(running, {"Authorization": f"Bearer {unsigned}"})).status_code == 401
 
 
@@ -179,30 +186,6 @@ async def test_the_local_token_route_refuses_a_request_that_came_through_a_proxy
         "/local/token", json={"subject": "dev"}, headers={"X-Forwarded-For": "198.51.100.7"}
     )
     assert response.status_code == 403
-
-
-def test_an_unknown_identity_provider_is_refused_and_the_installed_ones_are_listed():
-    with pytest.raises(IdentityConfigError) as refused:
-        load_identity(Settings(auth="no_such_provider"))
-    assert "local" in str(refused.value)
-
-
-def test_a_provider_whose_package_is_missing_says_which_extra_to_install(monkeypatch):
-    monkeypatch.setitem(sys.modules, "dc_auth", None)  # an import of it now fails, as if it were not installed
-    monkeypatch.delitem(sys.modules, "app.identity_dcauth", raising=False)
-    with pytest.raises(IdentityConfigError) as refused:
-        load_identity(Settings(auth="dc-auth"))
-    assert "extra" in str(refused.value)
-
-
-def test_the_core_modules_import_no_auth_library():
-    from pathlib import Path
-
-    names = ("dc_auth", "dc-auth", "jwt")
-    for module in ("identity.py", "main.py", "domain.py", "settings.py"):
-        text = (Path(__file__).parent.parent / "app" / module).read_text(encoding="utf-8")
-        imports = [line for line in text.splitlines() if line.startswith(("import ", "from "))]
-        assert not [line for line in imports if any(name in line for name in names)], module
 
 
 async def test_the_local_token_route_refuses_an_email_as_subject_or_tenant(running):
@@ -259,6 +242,6 @@ async def test_the_local_token_route_refuses_a_host_name_that_is_not_loopback(ru
 
 
 def test_the_local_provider_warns_at_start_that_it_is_for_development(caplog):
-    with caplog.at_level(logging.WARNING, logger="app.identity_local"):
+    with caplog.at_level(logging.WARNING, logger="agent_kit.identity.local"):
         make_app()
     assert any("development" in record.getMessage() for record in caplog.records)

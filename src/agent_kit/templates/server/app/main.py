@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from agent_kit.http import create_agent_app, create_user_app
+from agent_kit.identity import IdentityProvider, ScopeAuthorizer, ScopedPrincipal, load_identity, principal_dependency
 from agent_kit.plugins import load_agent
 from agent_kit.port import Agent, HmacTurnCredentials
 from agent_kit.tools import AppToolSurface
@@ -25,14 +26,7 @@ from domain_state.types import ActorKind, Principal
 from fastapi import Depends, FastAPI
 from fastapi.responses import FileResponse
 
-from app.domain import AGENT, SYSTEM, domain
-from app.identity import (
-    IdentityProvider,
-    ScopeAuthorizer,
-    ScopedPrincipal,
-    load_identity,
-    principal_dependency,
-)
+from app.domain import AGENT, OWNER, SYSTEM, domain
 from app.settings import Settings, from_environ
 
 logger = logging.getLogger(__name__)
@@ -75,7 +69,7 @@ def build_app(
         if isinstance(store, SqliteStore):
             store.close()
 
-    resolve = principal_dependency(identity)
+    resolve = principal_dependency(identity, person_role=OWNER, agent_role=AGENT)
     app = create_user_app(domain, service, runner, resolve, lifespan=lifespan)
 
     extra = identity.routes()
@@ -107,7 +101,7 @@ def create_app_from_env() -> FastAPI:
     logger.info("starting with agent plugin %s and identity provider %s", settings.agent["plugin"], settings.auth)
     return build_app(
         settings,
-        identity=load_identity(settings),
+        identity=load_identity(settings.auth, settings.auth_options),
         agent=load_agent(settings.agent),
         store=open_store(settings.database),
     )

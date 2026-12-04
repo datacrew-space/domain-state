@@ -32,7 +32,7 @@ Everything is configuration, read once at start from `APP_*` environment variabl
 | `APP_AGENT_PLUGIN` | Which agent plugin runs turns: `openai_compatible` (default) or `echo`, or any installed plugin |
 | `APP_AGENT_SETTINGS` | That plugin's other settings, as one JSON object |
 | `APP_AGENT_API_KEY` | The endpoint's key, if it needs one |
-| `APP_AUTH` | Identity provider, required: `local` (development only) or `dc-auth` |
+| `APP_AUTH` | Identity provider, required: `local` (development only) or `crew-auth` |
 | `APP_AUTH_AUDIENCE`, `APP_AUTH_ISSUER`, `APP_AUTH_JWKS_URL` | For providers that verify a real issuer's tokens |
 | `APP_TURN_KEY` | Signs the per-turn credential; 32 characters or more |
 
@@ -46,30 +46,28 @@ the start with the list of installed plugins.
 
 ### Identity
 
-The app's core knows only the port in `app/identity.py` (`IdentityProvider.authenticate(token) -> Identity`) and
-imports no auth library. A provider is one module registered in the entry-point group `app.identity`, and
-`APP_AUTH` names the one to use.
+Sign-in is not code in this app. `app/main.py` imports it from `agent_kit.identity`, which is built on the
+`crew-auth` package: crew-auth verifies the token (signature, issuer, audience, expiry, key set), and the module maps
+what it verified to who is calling. There is no identity or key-set file in `app/` to keep in step with anyone. A
+provider is registered in the entry-point group `agent_kit.identity`, and `APP_AUTH` names the one to use.
 
 * `local` is a development issuer inside the app: it signs RS256 tokens with a key made at start and
-  serves the public key as a key set, so there is no account to make. `POST /local/token` hands a token to a caller
+  publishes the public key as a key set, so there is no account to make. `POST /local/token` hands a token to a caller
   on this machine and refuses anyone else, including a request whose `Host` header is not `localhost`, `127.0.0.1`
   or `[::1]` (a page on another name that resolves here, DNS rebinding). It is for development and tests, not for a deployment that other people
   can reach.
-* `dc-auth` verifies tokens issued for your deployment, with the `dc-auth` package. It is an optional extra:
-  `pip install -e ".[dc-auth]"`, from a package index you configure for your installer. Set `APP_AUTH=dc-auth`,
-  `APP_AUTH_AUDIENCE`, and either `APP_AUTH_ISSUER` with `APP_AUTH_JWKS_URL` or neither (to use the package's
-  built-in issuer). The import of the package lives in one file, `app/identity_dcauth.py`.
+* `crew-auth` verifies tokens issued for your deployment. Set `APP_AUTH=crew-auth`, `APP_AUTH_AUDIENCE`, and either
+  `APP_AUTH_ISSUER` with `APP_AUTH_JWKS_URL` or neither (to trust the DataCrew issuer).
 
 A caller's tenancy (`scope`) and the id its writes are attributed to both come from the token's immutable user id
 (`sub`), never from an email address: an address can be reassigned, and its next holder would otherwise see the
 previous holder's records. Nothing reads an `email` claim. A user id that is blank, not text or email-like (an `@`
 after Unicode NFKC normalisation, so a fullwidth `@` counts) is refused with the same 401 as any bad token. That
 includes a credential whose `sub` is an email address: it is refused on purpose, so such an issuer must issue
-immutable ids to use this app. With `dc-auth`, a claims object that carries `user_id_immutable` (dc-auth 0.4.0 on)
-must have it true; 0.3.1 access tokens, whose user id is an already-validated `sub`, work as they are. Scope comes
+immutable ids to use this app. With `crew-auth`, the claims must say the user id is immutable (`user_id_immutable`). Scope comes
 from the verified token of each request and travels with that request's principal, so one subject holding tokens for
 two tenants gets the right tenant's data on every request. Two credentials share a scope only when their ids are
-the same: with `dc-auth`, a credential made for a person shares that person's scope only if its `sub` equals the
+the same: with `crew-auth`, a credential made for a person shares that person's scope only if its `sub` equals the
 person's access-token `user_id` (a credential whose `sub` is an email is refused); with the local issuer, subjects
 share a tenancy through the optional `tenant` claim, held to the same rules. Without either, the scope is the
 subject. The credential an agent runs
