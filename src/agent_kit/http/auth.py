@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from agent_kit.inprocess import current_claims
-from agent_kit.port import AggregateRef, CredentialRefusedError, RefusalReason
+from agent_kit.port import AggregateRef, CredentialRefusedError, DelegationRefusedError, RefusalReason
 from agent_kit.turns import TurnRunner
 from domain_state.errors import DependencyUnavailableError
 from domain_state.fastapi.openapi import EXTENSION
@@ -36,6 +36,26 @@ async def _refused(request: Request, exc: Exception) -> JSONResponse:
 
 def install_credential_handler(app: FastAPI) -> None:
     app.add_exception_handler(CredentialRefused, _refused)
+
+
+async def _delegation_refused(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, DelegationRefusedError)
+    logger.warning("delegated token refused: %s", exc.reason.value)
+    # Unlike a turn credential's refusal, the reason is the answer: it tells the person to sign in again.
+    body = {
+        "error": {
+            "code": "delegation_refused",
+            "message": "the session cannot act for you: sign in again",
+            "reason": exc.reason.value,
+            "retryable": False,
+        }
+    }
+    return JSONResponse(body, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+
+def install_delegation_handler(app: FastAPI) -> None:
+    """Answer a `DelegationRefusedError` as a 401 `delegation_refused` carrying its reason."""
+    app.add_exception_handler(DelegationRefusedError, _delegation_refused)
 
 
 def install_unparsable_body_handler(app: FastAPI, runner: TurnRunner) -> None:

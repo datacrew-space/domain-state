@@ -25,6 +25,7 @@ from agent_kit.port import (
     AgentPortError,
     AggregateRef,
     CredentialRefusedError,
+    DelegatedTokenSource,
     Done,
     ErrorEvent,
     InlineTools,
@@ -307,9 +308,14 @@ class TurnRunner:
         *,
         conversation_ref: str | None = None,
         op_id: str | None = None,
+        delegation: DelegatedTokenSource | None = None,
     ) -> TurnStream:
         """Take the aggregate's turn, record the run and start the agent. Raises `TurnInProgressError` while
         another turn holds the aggregate (nothing is written), and `NotFoundError` if `principal` cannot write it.
+
+        With a `delegation` (the user's session), its token is taken first and handed to the agent in the tool
+        access (`delegated_token`). A session that can no longer act raises `DelegationRefusedError` (or
+        `DelegationUnavailableError`) before anything is written. The token is never recorded or emitted.
 
         A repeated `start` with an `op_id` that already started a run does not run the agent again: it returns a
         stream with `replayed=True` holding the original run's `turn_ended`."""
@@ -317,6 +323,7 @@ class TurnRunner:
             raise TurnConfigError("the runner is closed")
         if not self.agent.stateful and self.config.transcript_collection is None:
             raise TranscriptNotConfiguredError("a stateless agent needs TurnConfig.transcript_collection")
+        delegated = await delegation.token() if delegation is not None else None
         held = await self._within(self.service.begin_turn(type_name, aggregate_id, principal))
         run_id: str | None = None
         started = False
@@ -337,7 +344,7 @@ class TurnRunner:
             transcript = () if self.agent.stateful else self._transcript(state, ref)
             stream = TurnStream(run_id)
             running = _Turn(type_name, aggregate_id, run_id, held, stream, credential.claims.expires_at)
-            tools = self._tool_access(running, credential, AggregateRef(type=type_name, id=aggregate_id))
+            tools = self._tool_access(running, credential, AggregateRef(type=type_name, id=aggregate_id), delegated)
             self._emit(running, TurnStarted(run_id=run_id, conversation_ref=ref))
             task = asyncio.create_task(self._drive(running, principal, turn, ref, tools, transcript))
             self._tasks.add(task)
@@ -581,12 +588,16 @@ class TurnRunner:
 
     # --- tools and heartbeat --------------------------------------------------------------------
 
-    def _tool_access(self, turn: _Turn, credential: TurnCredential, aggregate: AggregateRef) -> ToolAccess:
+    def _tool_access(
+        self, turn: _Turn, credential: TurnCredential, aggregate: AggregateRef, delegated: SecretStr | None
+    ) -> ToolAccess:
         if self.agent.tool_mode == "remote":
             endpoint = self.tools.endpoint
             if not endpoint:
                 raise TurnConfigError("a remote agent needs a tool surface with an endpoint")
-            return RemoteTools(endpoint=remote_endpoint(endpoint, aggregate), credential=credential.token)
+            return RemoteTools(
+                endpoint=remote_endpoint(endpoint, aggregate), credential=credential.token, delegated_token=delegated
+            )
 
         async def execute(call: ToolCall) -> ToolResult:
             refused = ToolResult(
@@ -604,7 +615,9 @@ class TurnRunner:
                 )
             return await self._run_tool(turn, claims, call)
 
-        return InlineTools(definitions=self.tools.definitions(credential.claims.role), execute=execute)
+        return InlineTools(
+            definitions=self.tools.definitions(credential.claims.role), execute=execute, delegated_token=delegated
+        )
 
     async def run_tool(self, claims: TurnClaims, call: ToolCall) -> ToolResult:
         """Run one tool call for a remote harness (the MCP endpoint), under claims `authenticate` has just verified.
