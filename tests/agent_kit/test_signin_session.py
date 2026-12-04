@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
+from fastapi import Depends, FastAPI
 
-from agent_kit.signin import CookieSigner
+from agent_kit.identity import LocalIdentity, ScopedPrincipal
+from agent_kit.signin import CookieSigner, cookie_principal_dependency
 from tests.agent_kit.signin_support import COOKIE_KEY, ORIGIN, cookie_attributes, signed_app
 
 
@@ -120,6 +123,40 @@ async def test_agent_bearer_tokens_still_work_and_are_agents(app):
     body = (await plain.get("/me", headers=app.bearer("agent-1", agent=True))).json()
     assert body["actor_id"] == "agent-1" and body["role"] == "agent"
     assert (await plain.get("/me", headers=app.bearer("u-ada"))).json()["role"] == "owner"
+
+
+def viewer_client(app, **roles):
+    resolve = cookie_principal_dependency(
+        LocalIdentity(app.local), app.plugin, person_role="owner", agent_role="agent", **roles
+    )
+    small = FastAPI()
+
+    @small.get("/me")
+    async def me(principal: ScopedPrincipal = Depends(resolve)) -> dict[str, str]:  # noqa: B008 (a FastAPI dependency)
+        return {"role": principal.role, "scope": principal.scope}
+
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=small), base_url=ORIGIN)
+
+
+async def test_a_viewer_bearer_token_gets_the_viewer_role_and_a_person_keeps_theirs(app):
+    async with viewer_client(app, viewer_role="viewer") as client:
+        viewer = (await client.get("/me", headers=app.bearer("u-vi", tenant="t1", viewer=True))).json()
+        person = (await client.get("/me", headers=app.bearer("u-ada"))).json()
+    assert viewer["role"] == "viewer"
+    assert person["role"] == "owner"
+
+
+async def test_a_viewer_bearer_token_is_refused_not_promoted_when_no_viewer_role_is_named(app):
+    async with viewer_client(app) as client:
+        response = await client.get("/me", headers=app.bearer("u-vi", viewer=True))
+    assert response.status_code == 403
+
+
+async def test_a_cookie_session_is_never_the_viewer_role(app):
+    await app.sign_in("u-ada")
+    async with viewer_client(app, viewer_role="viewer") as client:
+        client.cookies.update(app.client.cookies)
+        assert (await client.get("/me")).json()["role"] == "owner"
 
 
 # ---- cross-site writes ----
