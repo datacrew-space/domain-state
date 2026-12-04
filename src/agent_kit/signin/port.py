@@ -9,7 +9,7 @@ Providers are entry points of the group `agent_kit.signin` and `APP_SIGNIN` name
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 from fastapi import APIRouter, Request
 
@@ -39,9 +39,13 @@ class BrowserSignIn(ABC):
         site's own pages."""
 
     @abstractmethod
-    def routes(self, store: Store) -> APIRouter:
+    def routes(self, store: Store, *, on_refusal: Callable[[str], Awaitable[None]] | None = None) -> APIRouter:
         """The sign-in routes: start, the issuer's return, sign out, and the session description the page reads.
-        `store` holds the records that make a handoff single use."""
+        `store` holds the records that make a handoff single use.
+
+        `on_refusal`, when given, is awaited once for each sign-in the return route refuses, with a short reason code
+        (for example "state" or "replay") so the app can log it. The reason never carries the token, an email or a
+        claim value. A good sign-in does not call it."""
 
     def production_problems(self) -> list[str]:
         """What is wrong with this provider's settings for a real deployment (the deploy gate lists them). A provider

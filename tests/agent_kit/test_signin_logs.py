@@ -8,13 +8,18 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
+from domain_state.stores.memory import InMemoryStore
 from tests.agent_kit.serving import free_port, serve
 from tests.agent_kit.signin_support import (
     COOKIE_KEY,
+    ORIGIN,
     SESSION_COOKIE,
     STATE_COOKIE,
+    FakeIssuer,
     build_signed_app,
+    make_signin,
     signed_app,
     signin_settings,
 )
@@ -75,3 +80,38 @@ async def test_neither_the_token_nor_a_cookie_key_is_logged_or_answered(caplog, 
     assert token not in joined and token.split(".")[1] not in joined and token.split(".")[2] not in joined
     assert COOKIE_KEY not in joined
     assert not any(cookie and cookie in "\n".join(r.getMessage() for r in caplog.records) for cookie in cookies)
+
+
+async def _observed_sign_in(*, bad_state: bool):
+    """A sign-in through an app whose routes carry a refusal observer; returns (reasons seen, token, response)."""
+    reasons: list[str] = []
+
+    async def observe(reason: str) -> None:
+        reasons.append(reason)
+
+    config = signin_settings()
+    issuer = FakeIssuer(config.options["audience"])
+    plugin = make_signin(config, issuer)
+    app = FastAPI()
+    app.include_router(plugin.routes(InMemoryStore(), on_refusal=observe))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
+        started = await client.get("/auth/datacrew/start")
+        state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
+        token = issuer.mint("u-ada")
+        response = await client.get(
+            "/auth/datacrew", params={"token": token, "state": "x" * len(state) if bad_state else state}
+        )
+    return reasons, token, response
+
+
+async def test_a_refused_callback_tells_the_observer_why_without_the_token():
+    reasons, token, response = await _observed_sign_in(bad_state=True)
+    assert response.status_code == 400
+    assert len(reasons) == 1 and reasons[0]
+    assert token not in reasons[0] and "u-ada" not in reasons[0]
+
+
+async def test_a_good_sign_in_does_not_call_the_observer():
+    reasons, _token, response = await _observed_sign_in(bad_state=False)
+    assert response.status_code == 303
+    assert reasons == []
