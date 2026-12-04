@@ -42,7 +42,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
-import logging
 import re
 import secrets
 import time
@@ -69,8 +68,6 @@ from agent_kit.signin.port import BrowserSignIn, SignInConfigError
 from agent_kit.signin.settings import SignInSettings
 from domain_state.errors import VersionConflictError
 from domain_state.ports import Commit, Store
-
-logger = logging.getLogger(__name__)
 
 MAX_SESSION_SECONDS = 12 * 3600
 DEFAULT_SESSION_SECONDS = MAX_SESSION_SECONDS
@@ -314,7 +311,6 @@ class DatacrewSignIn(BrowserSignIn):
             return response
 
         def refuse(status: int, reason: str, title: str, message: str, *, again: bool = True) -> Response:
-            logger.warning("browser sign-in refused: %s", reason)
             page = _page(
                 status, title, message, href=START_PATH if again else "/", action="Try again" if again else "Back"
             )

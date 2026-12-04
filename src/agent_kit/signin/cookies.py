@@ -9,7 +9,7 @@ dropped, not even for a development server: browsers treat `http://localhost` as
 
 from __future__ import annotations
 
-import logging
+import logging  # noqa: TID251 (uvicorn's access logger is a stdlib logger; the filter must be one too)
 import time
 import unicodedata
 from collections.abc import Callable, Iterable

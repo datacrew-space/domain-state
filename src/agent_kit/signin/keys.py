@@ -18,7 +18,6 @@ issuer's keys do not hold is `UnknownKeyError` (a 401).
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -28,8 +27,6 @@ from typing import Any
 import jwt
 from crew_auth import TrustStoreUnavailableError
 from crew_auth.jwks import JwksCache, key_for_kid
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_DEADLINE_SECONDS = 6.0
 """The longest a callback waits for the key set: a little over crew-auth's own 5 second request timeout."""
@@ -83,7 +80,6 @@ class CrewAuthKeys:
         try:
             return await asyncio.wait_for(asyncio.shield(flight), timeout=self._deadline)
         except TimeoutError as err:
-            logger.warning("the issuer's key set did not answer within %.1f seconds", self._deadline)
             raise KeySetUnavailableError("the key server did not answer in time") from err
 
     def _landed(self, force: bool, flight: asyncio.Future[dict[str, Any]]) -> None:
@@ -97,7 +93,6 @@ class CrewAuthKeys:
         try:
             document = await loop.run_in_executor(self._executor, partial(self.cache.get, force=force))
         except TrustStoreUnavailableError as err:
-            logger.warning("the issuer's key set could not be fetched (%s)", err.reason)
             raise KeySetUnavailableError("the key server could not be reached") from err
         if self.cache.fetched_at != fetched_before:  # the cache really went to the server, not to its copy
             self._last_fetch = self._clock()
