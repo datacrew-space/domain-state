@@ -25,11 +25,17 @@ _credentials = Depends(_bearer)
 
 
 def cookie_principal_dependency(
-    provider: IdentityProvider, signin: BrowserSignIn, *, person_role: str, agent_role: str
+    provider: IdentityProvider,
+    signin: BrowserSignIn,
+    *,
+    person_role: str,
+    agent_role: str,
+    viewer_role: str | None = None,
 ) -> Callable[..., Awaitable[ScopedPrincipal]]:
     """The FastAPI dependency domain-state wants: a bearer token or the sign-in cookie in, `Principal` out. A person
-    signed in by cookie is the app's `person_role` with their own scope, the same as by bearer token."""
-    bearer = principal_dependency(provider, person_role=person_role, agent_role=agent_role)
+    signed in by cookie is the app's `person_role` with their own scope, the same as by bearer token. A cookie never
+    carries the viewer role (DataCrew sign-in never sets it); `viewer_role` only goes to the bearer path."""
+    bearer = principal_dependency(provider, person_role=person_role, agent_role=agent_role, viewer_role=viewer_role)
 
     async def resolve(request: Request, credentials: HTTPAuthorizationCredentials | None = _credentials):
         if request.headers.get("authorization") is not None:

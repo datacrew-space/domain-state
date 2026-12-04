@@ -77,9 +77,7 @@ def build_app(
     if signin is None:
         resolve = principal_dependency(identity, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER)
     else:
-        resolve = cookie_principal_dependency(
-            identity, signin, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER
-        )
+        resolve = cookie_principal_dependency(identity, signin, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER)
     app = create_user_app(domain, service, runner, resolve, lifespan=lifespan)
 
     extra = identity.routes()
