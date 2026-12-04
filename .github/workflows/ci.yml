@@ -37,15 +37,31 @@ permissions:
 
 jobs:
   # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
-  # GitHub-hosted. See ci-workflows docs/select-runner.md. It is the only place CI_RUNS_ON is read.
+  # GitHub-hosted. These are the rules of ci-workflows docs/select-runner.md, written as an expression: the shared
+  # selector always starts on a hosted machine, and while GitHub billing blocks those, nothing starts at all.
+  # Go back to the shared selector once it can run without a hosted machine.
   runner:
-    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
-    permissions:
-      contents: read
-    with:
-      tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
-      trusted-runs-on: ${{ vars.CI_RUNS_ON }}
-      trusted-actors: '["jaewilson07","alix-at-dc"]'
+    name: runner / select
+    runs-on: >-
+      ${{ fromJSON(
+        github.event.repository.visibility == 'private'
+        && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.actor)
+        && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.triggering_actor)
+        && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'pull_request'
+            && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.event.pull_request.user.login)
+            && github.event.pull_request.head.repo.full_name == github.repository))
+        && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      runs-on: ${{ steps.pick.outputs.runs-on }}
+    steps:
+      - name: Report the runner
+        id: pick
+        env:
+          PICK: ${{ runner.environment == 'self-hosted' && vars.CI_RUNS_ON || '"ubuntu-latest"' }}
+        run: echo "runs-on=$PICK" >> "$GITHUB_OUTPUT"
 
   python:
     needs: runner
