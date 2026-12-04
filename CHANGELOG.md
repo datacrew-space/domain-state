@@ -30,6 +30,16 @@
 
 ### Added
 
+- The tools over MCP (#45): `agent_kit.mcp.mount_mcp(agent_app, runner, McpSettings(public_url))` serves the same operations
+  the inline tools offer on a streamable-HTTP, stateless MCP endpoint, under the turn credential as a bearer token. `tools/list`
+  is `AppToolSurface.definitions`, a call goes through the new `TurnRunner.run_tool` (the inline executor's path: `tool_deadline`,
+  stall-watchdog activity) to `AppToolSurface.execute`, and the credential is checked once per request by
+  `TurnRunner.authenticate`, refused with the agent app's own 401. Retried calls replay (the call id hashes the JSON-RPC id,
+  tool and arguments; `_meta["space.datacrew.domain-state/call-id"]` names one). Host and Origin are checked (DNS rebinding).
+  Optional: new extra `agent-kit-mcp` (`mcp>=2.3,<3`); an app that does not import `agent_kit.mcp` never loads the SDK, and
+  nothing changes for it. See `docs/agent-kit/contract.md` section 6.
+  **Upgrade:** a remote agent's `RemoteTools.endpoint` is now `{AppToolSurface.endpoint}/{aggregate_type}/{aggregate_id}`
+  (it was the surface's `endpoint` unchanged), because the credential port verifies a credential against an aggregate.
 - Listing a caller's own aggregates: `AggregateType.listable(summary=, summary_model=)` opts a type in, then
   `DomainService.list_own(type, principal, limit=, cursor=)` and `GET /{path}` return the verified caller's own aggregates,
   newest activity first, in capped pages with an opaque cursor that cannot be used by another caller. A row is `id`, `kind`,

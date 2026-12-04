@@ -69,7 +69,8 @@ class AppToolSurface:
     def __init__(self, domain: Domain, *, endpoint: str | None = None, timeout: timedelta = timedelta(seconds=30)):
         self.domain = domain
         self.endpoint = endpoint
-        """The app's MCP URL for remote agents; None until the app serves one."""
+        """The app's MCP base URL for remote agents (`agent_kit.mcp`); None until the app serves one.
+        A remote turn is handed `{endpoint}/{aggregate_type}/{aggregate_id}`."""
         self.timeout = timeout
         self._app: FastAPI | None = None
         self._tools: dict[str, dict[str, DerivedTool]] = {}

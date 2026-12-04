@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol, Self, TypeVar
+from urllib.parse import quote
 
 from pydantic import SecretStr
 
@@ -77,6 +78,13 @@ END_UNRECORDED = "turn_end_unrecorded"
 AGENT_FAILED = "agent_failed"
 
 
+def remote_endpoint(base: str, aggregate: AggregateRef) -> str:
+    """The MCP URL a remote harness is handed for one turn: the surface's `endpoint` plus the aggregate the credential is
+    bound to, `{endpoint}/{type}/{id}`. The credential port verifies a credential against an aggregate, so the URL
+    names it, as every HTTP route does in its path."""
+    return f"{base.rstrip('/')}/{quote(aggregate.type, safe='')}/{quote(aggregate.id, safe='')}"
+
+
 class TurnConfigError(Exception):
     """The runner was wired up wrongly. Raised at construction or at `start`, never mid-turn."""
 
@@ -112,7 +120,8 @@ class ToolSurface(Protocol):
     """The tool layer, as the runner sees it."""
 
     endpoint: str | None
-    """The app's MCP URL, for remote agents. None when the app serves no endpoint."""
+    """The app's MCP base URL, for remote agents. None when the app serves no endpoint. A remote turn is handed
+    `{endpoint}/{aggregate_type}/{aggregate_id}` (`remote_endpoint`)."""
 
     def definitions(self, role: str) -> Sequence[ToolDefinition]: ...
 
@@ -577,9 +586,7 @@ class TurnRunner:
             endpoint = self.tools.endpoint
             if not endpoint:
                 raise TurnConfigError("a remote agent needs a tool surface with an endpoint")
-            return RemoteTools(endpoint=endpoint, credential=credential.token)
-
-        deadline = self.config.tool_deadline.total_seconds()
+            return RemoteTools(endpoint=remote_endpoint(endpoint, aggregate), credential=credential.token)
 
         async def execute(call: ToolCall) -> ToolResult:
             refused = ToolResult(
@@ -595,22 +602,42 @@ class TurnRunner:
                     content={"error": {"code": "tool_unavailable", "message": "the tool is unavailable"}},
                     is_error=True,
                 )
-            turn.in_flight += 1
-            try:
-                await self._touch(turn)
-                if turn.lost:
-                    return refused
-                return await asyncio.wait_for(self.tools.execute(claims, call), deadline)
-            except TimeoutError:
-                logger.warning("tool %s timed out in run %s", call.name, turn.run_id)
-                return ToolResult(
-                    content={"error": {"code": "tool_timeout", "message": "the tool call timed out"}}, is_error=True
-                )
-            finally:
-                turn.in_flight -= 1
-                await self._touch(turn)
+            return await self._run_tool(turn, claims, call)
 
         return InlineTools(definitions=self.tools.definitions(credential.claims.role), execute=execute)
+
+    async def run_tool(self, claims: TurnClaims, call: ToolCall) -> ToolResult:
+        """Run one tool call for a remote harness (the MCP endpoint), under claims `authenticate` has just verified.
+
+        It is the inline executor's own path after authentication: the call counts as activity for the stall
+        watchdog (the deadline and the lock lease are pushed out for as long as it runs), is bounded by
+        `tool_deadline`, and never raises for a refused or failed call. The activity is recorded only in the process
+        that owns the turn; a call that reaches another process is still run, but cannot keep the turn alive there."""
+        return await self._run_tool(self._turns.get(claims.run_id), claims, call)
+
+    async def _run_tool(self, turn: _Turn | None, claims: TurnClaims, call: ToolCall) -> ToolResult:
+        if turn is None:
+            return await self._run_bounded(claims, call)
+        turn.in_flight += 1
+        try:
+            await self._touch(turn)
+            if turn.lost:
+                return ToolResult(
+                    content={"error": {"code": "credential_refused", "message": "credential refused"}}, is_error=True
+                )
+            return await self._run_bounded(claims, call)
+        finally:
+            turn.in_flight -= 1
+            await self._touch(turn)
+
+    async def _run_bounded(self, claims: TurnClaims, call: ToolCall) -> ToolResult:
+        try:
+            return await asyncio.wait_for(self.tools.execute(claims, call), self.config.tool_deadline.total_seconds())
+        except TimeoutError:
+            logger.warning("tool %s timed out in run %s", call.name, claims.run_id)
+            return ToolResult(
+                content={"error": {"code": "tool_timeout", "message": "the tool call timed out"}}, is_error=True
+            )
 
     def _silence_limit(self, turn: _Turn) -> float:
         """Seconds of silence tolerated now: `heartbeat_limit`, or while a tool call runs, the longer of that and
