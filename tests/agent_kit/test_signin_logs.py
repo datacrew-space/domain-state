@@ -61,12 +61,14 @@ async def test_neither_the_token_nor_a_cookie_key_is_logged_or_answered(caplog, 
         with caplog.at_level(logging.DEBUG):
             started = await app.client.get("/auth/datacrew/start")
             state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
-            token = app.issuer.mint("u-ada", **override)
+            token = app.issuer.mint(**{"user_id": "u-ada", **override})
             response = await app.client.get("/auth/datacrew", params={"token": token, "state": state})
             replay = await app.client.get("/auth/datacrew", params={"token": token, "state": state})
             session = await app.client.get("/auth/session")
         cookies = [app.client.cookies.get(SESSION_COOKIE) or "", app.client.cookies.get(STATE_COOKIE) or ""]
-    surfaces = [r.getMessage() + str(r.exc_info) for r in caplog.records]
+    # The test client logs the URL it asked for (token and all); the app under test is every other logger.
+    ours = [r for r in caplog.records if not r.name.startswith(("httpx", "httpcore"))]
+    surfaces = [r.getMessage() + str(r.exc_info) for r in ours]
     for answered in (started, response, replay, session):
         surfaces.append(answered.text + str(answered.headers))
     joined = "\n".join(surfaces)
@@ -74,4 +76,4 @@ async def test_neither_the_token_nor_a_cookie_key_is_logged_or_answered(caplog, 
     assert COOKIE_KEY not in joined
     assert not any(cookie and cookie in "\n".join(r.getMessage() for r in caplog.records) for cookie in cookies)
     if override:
-        assert any("refused" in r.getMessage() for r in caplog.records), "a refusal leaves a reason in the log"
+        assert any("refused" in r.getMessage() for r in ours), "a refusal leaves a reason in the log"

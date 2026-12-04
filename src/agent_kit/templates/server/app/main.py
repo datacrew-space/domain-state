@@ -16,6 +16,7 @@ from agent_kit.http import create_agent_app, create_user_app
 from agent_kit.identity import IdentityProvider, ScopeAuthorizer, ScopedPrincipal, load_identity, principal_dependency
 from agent_kit.plugins import load_agent
 from agent_kit.port import Agent, HmacTurnCredentials
+from agent_kit.signin import BrowserSignIn, cookie_principal_dependency, load_signin
 from agent_kit.tools import AppToolSurface
 from agent_kit.turns import RenewableInMemoryTurnLock, TurnConfig, TurnRunner
 from domain_state.ports import SystemClock
@@ -47,6 +48,7 @@ def build_app(
     identity: IdentityProvider,
     agent: Agent,
     store: SqliteStore | InMemoryStore,
+    signin: BrowserSignIn | None = None,
 ) -> FastAPI:
     service = DomainService(
         domain, store, ScopeAuthorizer(read_only_roles=[VIEWER]), turn_lock=RenewableInMemoryTurnLock()
@@ -71,12 +73,20 @@ def build_app(
         if isinstance(store, SqliteStore):
             store.close()
 
-    resolve = principal_dependency(identity, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER)
+    # With browser sign-in, a signed-in browser's cookie speaks for the person too; a bearer token always wins.
+    if signin is None:
+        resolve = principal_dependency(identity, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER)
+    else:
+        resolve = cookie_principal_dependency(
+            identity, signin, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER
+        )
     app = create_user_app(domain, service, runner, resolve, lifespan=lifespan)
 
     extra = identity.routes()
     if extra is not None:
         app.include_router(extra)
+    if signin is not None:
+        app.include_router(signin.routes(store))
 
     @app.get("/me", tags=["app"], summary="Who the caller is, and the scope its records belong to")
     async def me(principal: ScopedPrincipal = Depends(resolve)) -> dict[str, str]:  # noqa: B008 (a FastAPI dependency)
@@ -106,4 +116,5 @@ def create_app_from_env() -> FastAPI:
         identity=load_identity(settings.auth, settings.auth_options),
         agent=load_agent(settings.agent),
         store=open_store(settings.database),
+        signin=load_signin(settings.signin) if settings.signin else None,
     )

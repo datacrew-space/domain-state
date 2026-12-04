@@ -4,9 +4,9 @@ are of `agent_kit.identity`."""
 from __future__ import annotations
 
 import pytest
+
 from agent_kit.signin import ENTRY_POINT_GROUP, BrowserSignIn, SignInConfigError, available_signins, load_signin
 from agent_kit.signin.datacrew import DatacrewSignIn
-
 from tests.agent_kit.signin_support import signin_settings
 
 

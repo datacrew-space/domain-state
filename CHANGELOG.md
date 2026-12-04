@@ -11,6 +11,14 @@
 
 ### Added
 
+- `agent_kit.signin` (#94): the DataCrew browser sign-in flow as an importable module, so an app carries no sign-in or key-set
+  file. Routes `/auth/datacrew/start`, `/auth/datacrew`, `/auth/signout`, `/auth/session`; a state cookie bound to the browser, checked
+  before the token; a single-use handoff whose `jti` is recorded by a compare-and-swap create in the app's store (SQLite, Postgres, MongoDB);
+  a signed `__Host-` session cookie with key rotation (`APP_SIGNIN_COOKIE_KEY`, `APP_SIGNIN_COOKIE_KEY_PREVIOUS`) and a 12-hour absolute cap;
+  `cookie_principal_dependency` (a bearer token or the cookie, same-origin writes only for the cookie). Providers are entry points of the group
+  `agent_kit.signin` (`datacrew` ships); `APP_SIGNIN_RESOURCE` has no default. The issuer's key set is crew-auth's `JwksCache`, awaited with one
+  shared fetch and a total deadline (`CrewAuthKeys`). The server template uses it and ships no sign-in files.
+
 - `agent_kit.plugins.letta_channel` (entry point `letta_channel`): an agent behind a channel bridge runs the turn. Stateful, remote
   tools; sends only the new input, `<app>:<conversation id>`, the MCP endpoint and the turn credential to `POST {bridge_url}/turn`
   and reads its SSE events; fixed error messages, deadlines, cancellation by closing the stream (contract section 9a, #47).
