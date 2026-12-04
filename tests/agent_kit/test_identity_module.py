@@ -15,11 +15,14 @@ from agent_kit.identity import (
     IdentityRejectedError,
     LocalIdentity,
     LocalIssuer,
+    ScopeAuthorizer,
     ScopedPrincipal,
     available_providers,
     load_identity,
     principal_dependency,
 )
+from domain_state.ports import AggregateMeta
+from domain_state.types import ActorKind
 
 
 @pytest.fixture
@@ -128,3 +131,56 @@ def test_the_dependency_makes_a_scoped_principal_with_the_apps_roles(local):
     assert client.get("/me", headers=bot).json() == {"role": "agent:author", "scope": "p"}
     assert client.get("/me").status_code == 401
     assert client.get("/me", headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def _viewer_app(local, **kwargs):
+    app = FastAPI()
+    resolve = principal_dependency(local, person_role="owner", agent_role="agent:author", **kwargs)
+
+    @app.get("/me")
+    async def me(principal: ScopedPrincipal = Depends(resolve)) -> dict[str, str]:
+        return {"role": principal.role, "scope": principal.scope}
+
+    return TestClient(app)
+
+
+def test_a_viewer_claim_marks_the_identity_a_viewer_and_the_default_is_not(local):
+    assert local.authenticate(local.issuer.mint(subject="v", viewer=True)).viewer is True
+    assert local.authenticate(local.issuer.mint(subject="p")).viewer is False
+    assert local.authenticate(local.issuer.mint(subject="p", extra_claims={"viewer": "yes"})).viewer is False
+
+
+def test_a_viewer_token_gets_the_viewer_role_and_others_keep_theirs(local):
+    client = _viewer_app(local, viewer_role="viewer")
+    viewer = {"Authorization": f"Bearer {local.issuer.mint(subject='v', tenant='p', viewer=True)}"}
+    person = {"Authorization": f"Bearer {local.issuer.mint(subject='p')}"}
+    assert client.get("/me", headers=viewer).json() == {"role": "viewer", "scope": "p"}
+    assert client.get("/me", headers=person).json() == {"role": "owner", "scope": "p"}
+
+
+def test_a_viewer_token_is_refused_when_the_app_names_no_viewer_role(local):
+    client = _viewer_app(local)
+    viewer = {"Authorization": f"Bearer {local.issuer.mint(subject='v', viewer=True)}"}
+    assert client.get("/me", headers=viewer).status_code == 403
+
+
+def _meta(scope):
+    return AggregateMeta(type="note", id="n1", scope_id=scope)
+
+
+def _principal(role, scope="p"):
+    return ScopedPrincipal(scope=scope, actor_id="a", actor_kind=ActorKind.human, role=role)
+
+
+async def test_a_read_only_role_reads_its_scope_but_cannot_write():
+    authorizer = ScopeAuthorizer(read_only_roles=["viewer"])
+    viewer, owner = _principal("viewer"), _principal("owner")
+    assert await authorizer.can_read(viewer, _meta("p")) is True
+    assert await authorizer.can_write(viewer, _meta("p")) is False
+    assert await authorizer.can_write(owner, _meta("p")) is True
+    assert await authorizer.can_read(viewer, _meta("other")) is False
+
+
+async def test_without_read_only_roles_every_role_writes_its_scope():
+    authorizer = ScopeAuthorizer()
+    assert await authorizer.can_write(_principal("viewer"), _meta("p")) is True
