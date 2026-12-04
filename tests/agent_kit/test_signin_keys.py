@@ -12,10 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from agent_kit.signin import CookieSigner, CrewAuthKeys, KeySetUnavailableError, UnknownKeyError
-from agent_kit.signin.datacrew import DatacrewSignIn, config_from
 from crew_auth.jwks import JwksCache
 
+from agent_kit.signin import CookieSigner, CrewAuthKeys, KeySetUnavailableError, UnknownKeyError
+from agent_kit.signin.datacrew import DatacrewSignIn, config_from
 from tests.agent_kit.jwks_server import key_server
 from tests.agent_kit.signin_support import (
     COOKIE_KEY,

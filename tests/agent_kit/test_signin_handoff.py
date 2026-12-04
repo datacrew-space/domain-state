@@ -12,10 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import jwt
 import pytest
-from agent_kit.signin import CookieSigner
 from cryptography.hazmat.primitives import serialization
 
 from agent_kit.identity import LocalIssuer
+from agent_kit.signin import CookieSigner
 from domain_state.stores.sqlite import SqliteStore
 from tests.agent_kit.signin_support import (
     COOKIE_KEY,

@@ -10,6 +10,8 @@ import time
 
 import jwt
 import pytest
+from starlette.requests import Request
+
 from agent_kit.signin import (
     CookieInvalidError,
     CookieSigner,
@@ -17,7 +19,6 @@ from agent_kit.signin import (
     origin_allows,
     safe_next,
 )
-from starlette.requests import Request
 
 KEY = "k" * 40
 OTHER = "o" * 40

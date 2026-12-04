@@ -1,8 +1,6 @@
 """A fake issuer (its own RSA key, its key set, its handoff tokens) and a small app wired to the DataCrew sign-in
 module, for the sign-in tests. Nothing here talks to datacrew.space."""
 
-from __future__ import annotations
-
 import re
 import time
 import uuid
@@ -14,6 +12,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Depends, FastAPI, HTTPException
+from pydantic import SecretStr
+
+from agent_kit.identity import LocalIdentity, LocalIssuer, ScopedPrincipal
 from agent_kit.signin import (
     CookieSigner,
     KeySetUnavailableError,
@@ -22,11 +25,6 @@ from agent_kit.signin import (
     cookie_principal_dependency,
 )
 from agent_kit.signin.datacrew import DatacrewSignIn, config_from
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Depends, FastAPI, HTTPException
-from pydantic import SecretStr
-
-from agent_kit.identity import LocalIdentity, LocalIssuer, ScopedPrincipal
 from domain_state.ports import Store
 from domain_state.stores.memory import InMemoryStore
 
@@ -104,7 +102,7 @@ class StaticKeys:
             raise UnknownKeyError("no readable header") from err
         for key in self.keys.keys:
             if key.key_id == kid:
-                return key
+                return key.key
         raise UnknownKeyError("no such key")
 
 
