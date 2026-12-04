@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -468,7 +467,7 @@ async def test_behind_a_proxy_the_public_host_and_a_listed_internal_host_are_acc
 
 
 async def test_nothing_secret_reaches_the_logs(setup, caplog):
-    caplog.set_level(logging.DEBUG)
+    caplog.set_level("DEBUG")
     token = setup.held.token()
     mcp = setup.mcp()
     await mcp.tools()

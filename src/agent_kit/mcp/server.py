@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -40,8 +39,6 @@ from agent_kit.port import AggregateRef, CredentialRefusedError, ToolCall, ToolR
 from agent_kit.turns import TurnRunner
 from domain_state.errors import DependencyUnavailableError
 from domain_state.fastapi.errors import envelope_response
-
-logger = logging.getLogger(__name__)
 
 CALL_ID_META_KEY = "space.datacrew.domain-state/call-id"
 """A client may name its own call in `_meta` under this key. Then the call's idempotency key is exactly the inline
@@ -178,7 +175,6 @@ class McpEndpoint:
             )
             return
         except TimeoutError:
-            logger.error("the credential of an MCP request could not be checked in time")
             err = DependencyUnavailableError("the credential could not be checked in time")
             await envelope_response(err)(scope, receive, send)
             return
