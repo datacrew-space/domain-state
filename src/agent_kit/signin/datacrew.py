@@ -45,7 +45,7 @@ import html
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -300,7 +300,7 @@ class DatacrewSignIn(BrowserSignIn):
 
     # ---- the routes ----
 
-    def routes(self, store: Store) -> APIRouter:
+    def routes(self, store: Store, *, on_refusal: Callable[[str], Awaitable[None]] | None = None) -> APIRouter:
         router = APIRouter()
         cfg = self.config
 
@@ -310,7 +310,9 @@ class DatacrewSignIn(BrowserSignIn):
             self._state.clear(response)
             return response
 
-        def refuse(status: int, reason: str, title: str, message: str, *, again: bool = True) -> Response:
+        async def refuse(status: int, reason: str, title: str, message: str, *, again: bool = True) -> Response:
+            if on_refusal is not None:
+                await on_refusal(reason)
             page = _page(
                 status, title, message, href=START_PATH if again else "/", action="Try again" if again else "Back"
             )
@@ -343,22 +345,24 @@ class DatacrewSignIn(BrowserSignIn):
                 or not STATE_PATTERN.fullmatch(state)
                 or not hmac.compare_digest(expected.encode(), state.encode())
             ):
-                return refuse(
+                return await refuse(
                     400, "state", "Sign-in could not be completed",
                     "This sign-in was not started in this browser, or it took too long. Start it again here.",
                 )  # fmt: skip
             if not token or len(token) > MAX_TOKEN_LENGTH:
-                return refuse(400, "token", "Sign-in could not be completed", "The sign-in did not bring a token.")
+                return await refuse(
+                    400, "token", "Sign-in could not be completed", "The sign-in did not bring a token."
+                )
             try:
                 handoff = await self.verify_handoff(token)
             except KeySetUnavailableError:
-                return refuse(
+                return await refuse(
                     503, "keys", "Sign-in is unavailable", "The sign-in service could not be reached. Try again soon."
                 )
             except HandoffRejectedError as err:
-                return refuse(401, str(err), "Sign-in could not be completed", "That sign-in is not valid here.")
+                return await refuse(401, str(err), "Sign-in could not be completed", "That sign-in is not valid here.")
             if not await self.claim(store, handoff):
-                return refuse(401, "replay", "Sign-in could not be completed", "That sign-in was already used.")
+                return await refuse(401, "replay", "Sign-in could not be completed", "That sign-in was already used.")
             response = RedirectResponse(safe_next(cookie.get("next") if cookie else None), status_code=303)
             self._session.set(response, {"user_id": handoff.user_id})
             return done(response)
