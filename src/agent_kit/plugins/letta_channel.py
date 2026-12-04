@@ -76,8 +76,8 @@ class LettaChannelConfig(BaseModel):
     """The bridge's base, for example `http://bridge.internal:8787`; `/turn` is appended."""
     bridge_token_env: str = Field(min_length=1, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     """The NAME of the environment variable holding the bridge's bearer token. A token value here is rejected."""
-    app_name: str = Field(min_length=1, pattern=r"^[A-Za-z0-9._-]+$")
-    """The app's name: the chat id sent is `<app_name>:<conversation id>`, which keeps two apps' chats apart."""
+    app_name: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_-]+$")
+    """The app's name: the chat id sent is `<app_name>.<conversation id>`, which keeps two apps' chats apart. No `.` or `:` in it."""
     expires_in: int = Field(default=1800, gt=0)
     """Seconds the harness may keep the turn's credential (`expiresIn`). Keep it at or below the runner's
     `credential_ttl`: the credential is refused at the end of the run whatever this says."""
@@ -165,7 +165,8 @@ class LettaChannelAgent:
             yield ErrorEvent(code=AgentErrorCode.agent_rejected, message=_MESSAGES[AgentErrorCode.agent_rejected])
             return
         body = {
-            "chatId": f"{self.config.app_name}:{ref}",
+            # No colon: letta-code 0.34.72 `normalizeChatTarget` strips a `word:` prefix off the agent's chat_id.
+            "chatId": f"{self.config.app_name}.{ref}",
             "text": render_input(turn),
             "toolEndpoint": tools.endpoint,
             "toolCredential": tools.credential.get_secret_value(),

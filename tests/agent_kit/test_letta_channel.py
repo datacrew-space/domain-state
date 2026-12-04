@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import httpx
 import pytest
@@ -69,6 +70,7 @@ def test_the_plugin_is_stateful_remote_and_discovered_by_entry_point():
         {"bridge_url": BRIDGE_URL, "app_name": "demo"},
         {"bridge_url": BRIDGE_URL, "bridge_token_env": "not a name; it is a value 123", "app_name": "demo"},
         {"bridge_url": BRIDGE_URL, "bridge_token_env": TOKEN_ENV, "app_name": "has:colon"},
+        {"bridge_url": BRIDGE_URL, "bridge_token_env": TOKEN_ENV, "app_name": "has.dot"},
     ],
 )
 def test_bad_settings_are_a_config_error_that_repeats_no_value(settings):
@@ -87,7 +89,7 @@ async def test_the_request_carries_only_the_new_input_the_conversation_id_and_th
     assert request.headers["authorization"] == f"Bearer {BRIDGE_TOKEN}"
     body = json.loads(request.content)
     assert set(body) == {"chatId", "text", "toolEndpoint", "toolCredential", "expiresIn"}
-    assert body["chatId"] == "demo:conv-7" and body["expiresIn"] == 900
+    assert body["chatId"] == "demo.conv-7" and body["expiresIn"] == 900
     assert (body["toolEndpoint"], body["toolCredential"]) == (TOOLS.endpoint, CREDENTIAL)
     assert "what is new" in body["text"] and "pin_note" in body["text"]
     assert [e.conversation_ref for e in events if isinstance(e, Done)] == ["conv-7"]
@@ -106,7 +108,7 @@ async def test_a_transcript_is_never_resent_and_a_first_turn_mints_a_conversatio
         )
     ]
     ref = events[-1].conversation_ref
-    assert ref.startswith("conv-") and json.loads(channel.requests[0].content)["chatId"] == f"demo:{ref}"
+    assert ref.startswith("conv-") and json.loads(channel.requests[0].content)["chatId"] == f"demo.{ref}"
 
 
 async def test_events_become_port_events_and_the_done_text_completes_a_short_stream():
@@ -239,3 +241,28 @@ async def test_neither_secret_is_in_the_repr_the_events_or_the_errors():
     dump = repr(agent) + repr(agent.config) + repr(events) + repr(TOOLS)
     assert CREDENTIAL not in dump and BRIDGE_TOKEN not in dump
     assert "signature" not in dump
+
+
+def _letta_normalize_chat_target(channel: str, value: str) -> str:
+    """Port of `normalizeChatTarget` from letta-code 0.34.72 `dist/gateway-core.js`."""
+    trimmed = value.strip()
+    if channel in ("signal", "microsoftteams"):
+        return trimmed
+    parts = [p for p in (part.strip() for part in trimmed.split(":")) if p]
+    word = re.compile(r"^[a-z_-]+$", re.IGNORECASE)
+    if len(parts) == 2 and word.match(parts[0]):
+        return parts[1]
+    if len(parts) == 3 and word.match(parts[0]) and word.match(parts[1]):
+        return parts[2]
+    return trimmed
+
+
+@pytest.mark.parametrize("ref", ["conv-7", "conv-8f05c1d2a3b44e5f9a0b1c2d3e4f5a6b", None])
+async def test_the_chat_key_survives_the_harness_chat_target_normalization(ref):
+    channel = Channel([stream(*reply_frames("ok"))])
+    events = await drain(agent_for(channel), ref=ref)
+
+    chat_id = json.loads(channel.requests[0].content)["chatId"]
+    assert ":" not in chat_id
+    assert _letta_normalize_chat_target("telegram", chat_id) == chat_id
+    assert chat_id == f"demo.{[e for e in events if isinstance(e, Done)][0].conversation_ref}"

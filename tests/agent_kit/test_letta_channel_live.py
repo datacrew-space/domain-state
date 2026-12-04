@@ -100,7 +100,7 @@ async def served(monkeypatch, clock, runners) -> AsyncIterator[Callable[..., Any
 async def test_two_concurrent_conversations_each_write_with_their_own_credential_and_it_dies_with_the_turn(served):
     held: dict[str, RemoteTools] = {}
     written: dict[str, Any] = {}
-    arrived: dict[str, asyncio.Event] = {"demo:one": asyncio.Event(), "demo:two": asyncio.Event()}
+    arrived: dict[str, asyncio.Event] = {"demo.one": asyncio.Event(), "demo.two": asyncio.Event()}
 
     async def harness(chat_id: str, tools: RemoteTools) -> None:
         held[chat_id] = tools
@@ -116,14 +116,14 @@ async def test_two_concurrent_conversations_each_write_with_their_own_credential
     ended = [await asyncio.wait_for(s.wait(), DEADLINE) for s in (first, second)]
 
     assert [(e.status, e.conversation_ref) for e in ended] == [("completed", "one"), ("completed", "two")]
-    assert sorted(b["chatId"] for b in bridge.bodies) == ["demo:one", "demo:two"]
+    assert sorted(b["chatId"] for b in bridge.bodies) == ["demo.one", "demo.two"]
     assert all(set(b) == {"chatId", "text", "toolEndpoint", "toolCredential", "expiresIn"} for b in bridge.bodies)
     credentials = {chat: t.credential.get_secret_value() for chat, t in held.items()}
-    assert credentials["demo:one"] != credentials["demo:two"]
-    assert held["demo:one"].endpoint.endswith(f"/room/{world.room}")
-    assert held["demo:two"].endpoint.endswith(f"/room/{other}")
+    assert credentials["demo.one"] != credentials["demo.two"]
+    assert held["demo.one"].endpoint.endswith(f"/room/{world.room}")
+    assert held["demo.two"].endpoint.endswith(f"/room/{other}")
 
-    for chat, run, room in (("demo:one", first.run_id, world.room), ("demo:two", second.run_id, other)):
+    for chat, run, room in (("demo.one", first.run_id, world.room), ("demo.two", second.run_id, other)):
         assert not written[chat].is_error
         state = (await world.service.get("room", room, SYSTEM)).aggregate
         assert [n["title"] for n in state["notes"]] == [f"from {chat}"]
@@ -136,7 +136,7 @@ async def test_two_concurrent_conversations_each_write_with_their_own_credential
             async with sdk_client(tools, "auto") as client:
                 await client.list_tools()
         assert refused.group_contains(MCPError)
-    assert [n["title"] for n in (await world.state())["notes"]] == ["from demo:one"]
+    assert [n["title"] for n in (await world.state())["notes"]] == ["from demo.one"]
 
 
 async def test_a_conversation_continues_with_the_same_chat_id_and_only_the_new_text(served):
@@ -151,7 +151,7 @@ async def test_a_conversation_continues_with_the_same_chat_id_and_only_the_new_t
 
     assert ended.status == "completed"
     one, two = bridge.bodies
-    assert one["chatId"] == two["chatId"] and one["chatId"].startswith("demo:conv-")
+    assert one["chatId"] == two["chatId"] and one["chatId"].startswith("demo.conv-")
     assert (one["text"], two["text"]) == ("first words", "second words")
 
 
