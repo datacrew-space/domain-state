@@ -92,7 +92,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
+      # The self-hosted runners have no docker socket, so a
       # The cubby runners have no docker socket (infra-cubby apps/github-runner README), so a
       # `services:` container cannot start there. Install Postgres inside the job instead; the
       # runner is root in its own container, hosted runners use sudo.
@@ -297,7 +297,7 @@ jobs:
   # The single required status check. It lives in the caller, not in the reusable workflow, so the
   # check name stays `ci-ok`. `if: always()` runs it even when a needed job failed, where a skipped
   # gate would count as a pass for branch protection. It needs the selector and fails unless the selector
-  # succeeded: a failed selector skips every job after it. It runs where the selector says (cubby for
+  # succeeded: a failed selector skips every job after it. It runs where the selector says (a self-hosted runner for
   # trusted accounts), and falls back to a hosted machine when the selector gave no answer, so it can still fail.
   ci-ok:
     name: ci-ok
