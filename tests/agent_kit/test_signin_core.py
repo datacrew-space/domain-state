@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 import time
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -162,11 +162,8 @@ def test_a_cookie_write_is_allowed_only_from_this_origin(headers, allowed):
 
 
 def test_the_log_filter_hides_the_named_query_values_and_nothing_else():
-    record = logging.LogRecord(
-        "uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
-        ("1.2.3.4:5", "GET", "/auth/datacrew?token=aaa.bbb.ccc&state=zzz&keep=1", "1.1", 303), None,
-    )  # fmt: skip
+    record = SimpleNamespace(args=("1.2.3.4:5", "GET", "/auth/datacrew?token=aaa.bbb.ccc&state=zzz&keep=1", "1.1", 303))
     assert QueryRedactingFilter(("token", "state")).filter(record) is True
-    text = record.getMessage()
+    text = record.args[2]
     assert "aaa" not in text and "zzz" not in text
     assert "token=" in text and "keep=1" in text
