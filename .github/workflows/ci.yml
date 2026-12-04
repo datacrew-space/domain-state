@@ -92,9 +92,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      # The self-hosted runners have no docker socket, so a
-      # The cubby runners have no docker socket (infra-cubby apps/github-runner README), so a
-      # `services:` container cannot start there. Install Postgres inside the job instead; the
+
+      # The self-hosted runners have no docker socket, so a `services:` container
+      # cannot start there. Install Postgres inside the job instead; the
       # runner is root in its own container, hosted runners use sudo.
       - name: Start Postgres
         run: |
