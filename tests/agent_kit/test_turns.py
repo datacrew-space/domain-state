@@ -160,7 +160,7 @@ async def test_a_remote_agent_gets_the_endpoint_and_a_credential_that_acts_as_th
     stream = await start(runner, world)
     await drain(stream)
 
-    assert agent.calls[0].tools.endpoint == world.surface.endpoint
+    assert agent.calls[0].tools.endpoint == f"{world.surface.endpoint}/room/{world.room}", "the URL names the aggregate"
     [note] = (await world.state())["notes"]
     frame = (await world.service.history("room", world.room, SYSTEM, item_id=note["id"]))[-1]
     assert frame.actor.agent_run_id == stream.run_id

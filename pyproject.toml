@@ -15,8 +15,12 @@ postgres = ["asyncpg>=0.30.0"]
 mongo = ["pymongo>=4.17,<5"]
 mdrag = ["httpx>=0.27.0"]
 agent-kit = ["fastapi>=0.136.0", "httpx>=0.27.0"]
+# The MCP endpoint (agent_kit.mcp). The ceiling is a major version: 2.x replaced the 1.x low-level server API
+# (`Server(on_call_tool=...)`, `StreamableHTTPSessionManager`) this serialisation is written against. Lift it by
+# running the MCP tests against the next major.
+agent-kit-mcp = ["domain-state[agent-kit]", "mcp>=2.3,<3"]
 dev = [
-    "domain-state[fastapi,postgres,mongo,mdrag,agent-kit]",
+    "domain-state[fastapi,postgres,mongo,mdrag,agent-kit,agent-kit-mcp]",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "uvicorn>=0.30",
@@ -31,7 +35,7 @@ openai_compatible = "agent_kit.plugins.openai_compatible:build"
 
 [dependency-groups]
 dev = [
-    "domain-state[fastapi,postgres,mongo,mdrag,agent-kit]",
+    "domain-state[fastapi,postgres,mongo,mdrag,agent-kit,agent-kit-mcp]",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.15.20",
