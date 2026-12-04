@@ -15,6 +15,7 @@ Status: pre-release, built from dry runs against bid-buddy, the onlyalix blog an
 - **Building an mdrag knowledge-app plugin:** this spec is the registration contract (declared level, R13, R21, R22, R30c, R32 for owned kinds; the section 12 conformance tests as a release gate). See mdrag ADR 0056, `docs/adr/0056-knowledge-apps-are-plugins.md` (mdrag PR #1887), and the manifest in [mdrag#1871](https://github.com/jaewilson07/mdrag/issues/1871).
 - **Skills:** `define-domain-state` (new domain), `conform-to-domain-state` (existing API), `use-domain-state-api` (consuming one), in this repo's `.agents/skills/`.
 - **Server template:** `python -m agent_kit.instantiate <empty-dir>` makes a domain-state app with an agent in it (`domain-state[agent-kit]`).
+- **Agent plugins:** `openai_compatible` (inline tools, stateless) and `letta_channel` (an agent behind a channel bridge: stateful, tools over the app's MCP endpoint), chosen by configuration through the `agent_kit.agents` entry point. See [`docs/agent-kit/contract.md`](docs/agent-kit/contract.md) sections 9 and 9a.
 
 ## mdrag client (optional extra)
 
