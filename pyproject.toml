@@ -55,12 +55,12 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 # TEMPORARY PIN. crew-auth (the organisation's token verification and JWKS package) is private and has no release on
-# the private index yet, so uv takes it by git at one commit: the head of crew-auth PR #22 (the delegated-token client,
+# the private index yet, so uv takes it by git at one commit: the head of crew-auth PR #22 (after the 2026-12-04 history rewrite) (the delegated-token client,
 # crew-auth#21), which this pin tracks until #22 merges; then move it to the merge commit. Lifting
 # condition: when crew-auth is released to the private index, delete this table and raise `crew-auth>=` in the
 # agent-kit extra to the released version. pip ignores this table: install crew-auth by hand first, or use uv.
 [tool.uv.sources]
-crew-auth = { git = "https://github.com/datacrew-space/crew-auth.git", rev = "0a4bccccc5131f46b31683852b1bf450c956f3f4" }  # pragma: allowlist secret (a commit sha)
+crew-auth = { git = "https://github.com/datacrew-space/crew-auth.git", rev = "39a69a75a0d3621c39038855c4d6699f1659d279" }  # pragma: allowlist secret (a commit sha)
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/domain_state", "src/agent_kit"]
