@@ -25,7 +25,7 @@ def app_files(root: Path) -> list[Path]:
 def test_the_app_has_no_identity_or_jwks_files_of_its_own(tmp_path):
     instantiate(tmp_path / "notes", name="notes")
     own = [p.name for p in (tmp_path / "notes").rglob("*") if p.is_file() and IDENTITY_FILE.search(p.name)]
-    assert sorted(own) == ["test_identity.py"], "only the app's sign-in tests may carry the name"
+    assert sorted(own) == ["test_identity.py", "test_signin.py"], "only the app's sign-in tests may carry the name"
 
 
 def test_the_app_imports_no_token_or_key_library_and_signs_in_through_the_module(tmp_path):

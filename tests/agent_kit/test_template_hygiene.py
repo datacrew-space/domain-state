@@ -69,6 +69,17 @@ def test_the_default_install_names_no_package_index_and_no_verification_library(
     assert "index-url" not in text.lower() and "[[tool.uv" not in text and "http" not in dependencies
 
 
+def test_an_instantiated_app_has_no_sign_in_or_key_set_files_and_names_no_jwt_library(tmp_path):
+    """Sign-in is the imported `agent_kit.signin`: nothing in the app decodes a token, caches keys or signs a cookie."""
+    root = tmp_path / "app"
+    instantiate(root, name="notes")
+    names = sorted(p.name for p in (root / "app").glob("*.py"))
+    assert not [n for n in names if any(word in n for word in ("signin", "jwks", "session", "cookie"))], names
+    for path in (root / "app").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "import jwt" not in text and "JwksCache" not in text, f"{path.name} carries token code"
+
+
 @pytest.mark.skipif(
     os.environ.get("RUN_INSTALL_TEST") != "1", reason="slow: builds a virtual environment (RUN_INSTALL_TEST=1)"
 )

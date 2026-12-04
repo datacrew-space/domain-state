@@ -41,6 +41,10 @@ local = "agent_kit.identity.local:build"
 crew-auth = "agent_kit.identity.crew:build"
 dc-auth = "agent_kit.identity.crew:build"
 
+# Browser sign-in providers, chosen by APP_SIGNIN (optional: with none, only bearer tokens identify a caller).
+[project.entry-points."agent_kit.signin"]
+datacrew = "agent_kit.signin.datacrew:build"
+
 [dependency-groups]
 dev = [
     "domain-state[fastapi,postgres,mongo,mdrag,agent-kit,agent-kit-mcp]",

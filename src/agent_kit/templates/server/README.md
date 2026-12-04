@@ -35,6 +35,7 @@ Everything is configuration, read once at start from `APP_*` environment variabl
 | `APP_AUTH` | Identity provider, required: `local` (development only) or `crew-auth` |
 | `APP_AUTH_AUDIENCE`, `APP_AUTH_ISSUER`, `APP_AUTH_JWKS_URL` | For providers that verify a real issuer's tokens |
 | `APP_TURN_KEY` | Signs the per-turn credential; 32 characters or more |
+| `APP_SIGNIN` and `APP_SIGNIN_*` | Browser sign-in, optional (see Browser sign-in below) |
 
 ### Choosing the agent
 
@@ -43,6 +44,17 @@ chat-completions endpoint (`APP_AGENT_SETTINGS={"base_url": "...", "model": "...
 offline agent that repeats the message. Another plugin is one more entry point in the group `agent_kit.agents` (see
 `app/echo_agent.py` for the smallest one). Nothing in `app/` changes when you choose another. An unknown name stops
 the start with the list of installed plugins.
+
+### Browser sign-in
+
+A person can also sign in from the browser. That is not code in this app either: `agent_kit.signin` carries the whole
+flow (`/auth/datacrew/start`, the return at `/auth/datacrew`, `/auth/signout`, `/auth/session`), and `app/main.py` only
+hands it the settings. Set `APP_SIGNIN=datacrew` with `APP_SIGNIN_ISSUER`, `APP_SIGNIN_JWKS_URL`,
+`APP_SIGNIN_SSO_URL`, `APP_SIGNIN_AUDIENCE` (this app's own origin) and `APP_SIGNIN_COOKIE_KEY` (see `env.example`).
+`APP_SIGNIN_RESOURCE` defaults to this app's name. The handoff token is single use, recorded in the same store as
+your data; the session is an absolute 12 hours at most. A bearer token always wins over the cookie, and a write made
+with the cookie must come from this site's own pages. Another provider is one more entry point in the group
+`agent_kit.signin`.
 
 ### Identity
 
