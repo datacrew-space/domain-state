@@ -281,8 +281,8 @@ jobs:
   # The single required status check. It lives in the caller, not in the reusable workflow, so the
   # check name stays `ci-ok`. `if: always()` runs it even when a needed job failed, where a skipped
   # gate would count as a pass for branch protection. It needs the selector and fails unless the selector
-  # succeeded: a failed selector skips every job after it. It runs on a hosted machine so it starts whatever
-  # the selector answers.
+  # succeeded: a failed selector skips every job after it. It runs where the selector says (cubby for
+  # trusted accounts), and falls back to a hosted machine when the selector gave no answer, so it can still fail.
   ci-ok:
     name: ci-ok
     needs:
@@ -291,7 +291,7 @@ jobs:
       - test
       - wheel
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
       # No hand-kept list: this reads every job in `needs`, so a job you add there is gated automatically.
