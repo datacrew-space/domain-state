@@ -7,6 +7,7 @@ tool access a provider is handed.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from dataclasses import dataclass
@@ -126,11 +127,15 @@ async def app():
 
 
 async def settle(app: App, user: str, run_id: str) -> dict:
-    while True:
-        state = (await app.service.get("room", app.rooms[user], SYSTEM)).aggregate
-        run = next(r for r in state["runs"] if r["id"] == run_id)
-        if run["status"] != "running":
-            return run
+    async def ended() -> dict:
+        while True:
+            state = (await app.service.get("room", app.rooms[user], SYSTEM)).aggregate
+            run = next(r for r in state["runs"] if r["id"] == run_id)
+            if run["status"] != "running":
+                return run
+            await asyncio.sleep(0.005)
+
+    return await asyncio.wait_for(ended(), 5)
 
 
 # --- two users, two tokens ---------------------------------------------------------------------------------------
@@ -321,6 +326,14 @@ async def test_a_token_that_is_not_yet_in_its_window_is_used_as_is(app):
     assert sum(1 for r in app.mdrag.requests if r.url.path == "/api/v1/apps/token") == 1
 
 
+async def test_an_expired_token_is_refused_by_the_api(app):
+    token = await _signed_in_token(app, "dc_user-a")
+    own = f"/rooms/{app.rooms['user-a']}"
+    assert (await app.client.get(own, headers=app.as_(token))).status_code == 200
+    app.mdrag.expire(token)
+    assert (await app.client.get(own, headers=app.as_(token))).status_code == 401
+
+
 async def test_a_slow_or_down_mdrag_is_unavailable_not_a_verdict_on_the_token(app):
     token = await _signed_in_token(app, "dc_user-a")
     app.mdrag.down = True
@@ -345,6 +358,8 @@ async def test_the_token_appears_in_no_log_event_stored_record_repr_or_error_tex
     secrets: list[str] = []
     seen: list[str] = []
 
+    refused = await app.start("user-b")  # no session: the refusal body is checked too
+    seen.append(refused.text)
     session = await app.delegations.sign_in("dc_user-a")
     stream = await app.runner.start(
         "room", app.rooms["user-a"], scoped("user-a"), TurnInput(text="hello"), delegation=session
@@ -358,6 +373,24 @@ async def test_the_token_appears_in_no_log_event_stored_record_repr_or_error_tex
     await settle(app, "user-a", response.json()["run_id"])
     secrets.append((await session.token()).get_secret_value())
     assert len(set(secrets)) == 2
+
+    # A stateless agent makes the runner store a transcript; it must hold no token either.
+    stateless = TurnRunner(
+        app.service,
+        agent=FakeAgent(scripted_reply("done"), stateful=False),
+        credentials=app.runner.credentials,
+        tools=app.runner.tools,
+        system_principal=SYSTEM,
+        config=TurnConfig(transcript_collection="transcript"),
+    )
+    try:
+        stream = await stateless.start(
+            "room", app.rooms["user-a"], scoped("user-a"), TurnInput(text="hello"), delegation=session
+        )
+        await stream.wait()
+    finally:
+        await stateless.aclose()
+    assert (await app.service.get("room", app.rooms["user-a"], SYSTEM)).aggregate["transcript"]
 
     tools = app.agent.calls[0].tools
     seen += [repr(tools), str(tools), repr(session), str(session), repr(app.delegations)]

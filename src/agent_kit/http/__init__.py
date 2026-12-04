@@ -6,6 +6,7 @@ from agent_kit.http.auth import (
     CredentialRefused,
     credential_principal_dependency,
     install_credential_handler,
+    install_delegation_handler,
 )
 from agent_kit.http.router import StartTurnRequest, TurnStartedResponse, build_agent_router
 
@@ -19,4 +20,5 @@ __all__ = [
     "create_user_app",
     "credential_principal_dependency",
     "install_credential_handler",
+    "install_delegation_handler",
 ]

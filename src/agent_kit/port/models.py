@@ -82,10 +82,12 @@ ToolExecutor = Callable[[ToolCall], Awaitable[ToolResult]]
 @dataclass(frozen=True)
 class InlineTools:
     """The app runs the tool loop: definitions to offer, and an executor that acts under the turn's credential,
-    which the executor holds so the model never sees it."""
+    which the executor holds so the model never sees it. `delegated_token` is the user's session token when the app
+    keeps one (`DelegatedTokenSource`), for the agent's own calls to mdrag; it is a secret and never logged."""
 
     definitions: Sequence[ToolDefinition]
     execute: ToolExecutor
+    delegated_token: SecretStr | None = field(default=None, repr=False)
     mode: Literal["inline"] = field(default="inline", init=False)
 
 
@@ -95,6 +97,8 @@ class RemoteTools:
 
     endpoint: str
     credential: SecretStr
+    delegated_token: SecretStr | None = field(default=None, repr=False)
+    """The user's session token when the app keeps one: the same token works for mdrag and for the app's API."""
     mode: Literal["remote"] = field(default="remote", init=False)
 
 

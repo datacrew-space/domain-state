@@ -24,6 +24,7 @@ class Minted:
     user_id: str
     agent_run_id: str
     refresh_closed: bool = False
+    expired: bool = False
 
 
 class FakeMdrag:
@@ -35,6 +36,10 @@ class FakeMdrag:
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self)
+
+    def expire(self, token: str) -> None:
+        """mdrag now refuses `token` as expired, whatever the caller's clock says."""
+        self.tokens[token].expired = True
 
     def close_refresh_window(self, token: str) -> None:
         self.tokens[token].refresh_closed = True
@@ -76,6 +81,8 @@ class FakeMdrag:
         held = self.tokens.get(bearer)
         if held is None:
             return httpx.Response(200, json={"user_id": "", "email": ""})
+        if held.expired:
+            return _refusal(401, "delegated_token_expired")
         return httpx.Response(
             200,
             json={

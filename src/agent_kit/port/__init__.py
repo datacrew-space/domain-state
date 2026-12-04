@@ -15,6 +15,13 @@ from agent_kit.port.credentials import (
     TurnCredential,
     TurnCredentials,
 )
+from agent_kit.port.delegation import (
+    DelegatedTokenSource,
+    DelegationRefusal,
+    DelegationRefusedError,
+    DelegationSessions,
+    DelegationUnavailableError,
+)
 from agent_kit.port.events import (
     AGENT_EVENT,
     TERMINAL_EVENTS,
@@ -54,6 +61,11 @@ __all__ = [
     "AggregateRef",
     "ConversationNotFoundError",
     "CredentialRefusedError",
+    "DelegatedTokenSource",
+    "DelegationRefusal",
+    "DelegationRefusedError",
+    "DelegationSessions",
+    "DelegationUnavailableError",
     "Done",
     "ErrorEvent",
     "HmacTurnCredentials",
