@@ -43,6 +43,8 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 TENANT_CLAIM = "tenant"
 """Optional: a tenancy shared by several subjects (a person and the agent credentials made for them). Without it
 the scope is the subject. Never an email."""
+VIEWER_CLAIM = "viewer"
+"""Optional, true only as the boolean `true`: the token grants read access only."""
 KEY_SET_PATH = "/jwks.json"
 
 
@@ -75,6 +77,7 @@ class LocalIssuer:
         subject: str,
         tenant: str | None = None,
         agent: bool = False,
+        viewer: bool = False,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         extra_claims: dict[str, Any] | None = None,
     ) -> str:
@@ -89,6 +92,7 @@ class LocalIssuer:
             "iat": now,
             "exp": now + ttl_seconds,
             "agent": agent,
+            VIEWER_CLAIM: viewer,
         }
         if tenant is not None:
             claims[TENANT_CLAIM] = tenant
@@ -158,7 +162,12 @@ class LocalIdentity(IdentityProvider):
             raise IdentityRejectedError("token failed verification") from err
         actor_id = require_stable_id(claims.sub)
         scope = require_stable_id(claims.raw[TENANT_CLAIM]) if TENANT_CLAIM in claims.raw else actor_id
-        return Identity(actor_id=actor_id, scope=scope, agent=claims.raw.get("agent") is True)
+        return Identity(
+            actor_id=actor_id,
+            scope=scope,
+            agent=claims.raw.get("agent") is True,
+            viewer=claims.raw.get(VIEWER_CLAIM) is True,
+        )
 
     def routes(self) -> APIRouter:
         router = APIRouter()

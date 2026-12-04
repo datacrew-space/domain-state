@@ -26,7 +26,7 @@ from domain_state.types import ActorKind, Principal
 from fastapi import Depends, FastAPI
 from fastapi.responses import FileResponse
 
-from app.domain import AGENT, OWNER, SYSTEM, domain
+from app.domain import AGENT, OWNER, SYSTEM, VIEWER, domain
 from app.settings import Settings, from_environ
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,9 @@ def build_app(
     agent: Agent,
     store: SqliteStore | InMemoryStore,
 ) -> FastAPI:
-    service = DomainService(domain, store, ScopeAuthorizer(), turn_lock=RenewableInMemoryTurnLock())
+    service = DomainService(
+        domain, store, ScopeAuthorizer(read_only_roles=[VIEWER]), turn_lock=RenewableInMemoryTurnLock()
+    )
     credentials = HmacTurnCredentials(settings.turn_key, SystemClock(), agent_id=settings.agent_id, agent_role=AGENT)
     surface = AppToolSurface(domain)
     runner = TurnRunner(
@@ -69,7 +71,7 @@ def build_app(
         if isinstance(store, SqliteStore):
             store.close()
 
-    resolve = principal_dependency(identity, person_role=OWNER, agent_role=AGENT)
+    resolve = principal_dependency(identity, person_role=OWNER, agent_role=AGENT, viewer_role=VIEWER)
     app = create_user_app(domain, service, runner, resolve, lifespan=lifespan)
 
     extra = identity.routes()

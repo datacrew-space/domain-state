@@ -25,6 +25,8 @@ class Identity:
     It derives from an immutable id (by default the user id itself), never from an email, which can be reassigned."""
     agent: bool = False
     """True for a service or agent credential, false for a person."""
+    viewer: bool = False
+    """True when the token grants read access only. The app maps it to a read-only role of its own."""
 
 
 class IdentityRejectedError(Exception):

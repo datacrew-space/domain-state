@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 
 from fastapi import Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -30,7 +30,12 @@ class ScopeAuthorizer:
     404). Two principals skip the scope check because the app itself built them: the runner's system principal,
     and the agent of a running turn (`agent_run_id` is set only from a verified turn credential, which is bound to
     one aggregate the starting person could already write). Any other principal that does not carry a scope is
-    refused."""
+    refused.
+
+    `read_only_roles` names roles that read their scope but never write (a viewer): `can_write` is False for them."""
+
+    def __init__(self, *, read_only_roles: Collection[str] = ()) -> None:
+        self._read_only_roles = frozenset(read_only_roles)
 
     async def can_read(self, principal: Principal, meta: AggregateMeta) -> bool:
         if principal.actor_kind is ActorKind.system or principal.agent_run_id is not None:
@@ -38,6 +43,8 @@ class ScopeAuthorizer:
         return isinstance(principal, ScopedPrincipal) and meta.scope_id is not None and meta.scope_id == principal.scope
 
     async def can_write(self, principal: Principal, meta: AggregateMeta) -> bool:
+        if principal.role in self._read_only_roles:
+            return False
         return await self.can_read(principal, meta)
 
 
@@ -46,11 +53,13 @@ _credentials = Depends(_bearer)
 
 
 def principal_dependency(
-    provider: IdentityProvider, *, person_role: str, agent_role: str
+    provider: IdentityProvider, *, person_role: str, agent_role: str, viewer_role: str | None = None
 ) -> Callable[..., Awaitable[ScopedPrincipal]]:
     """The FastAPI dependency domain-state wants: bearer token in, `Principal` out. Declared with `HTTPBearer` so
     the OpenAPI description states how callers authenticate. The app names the roles its domain gives a person and
-    an agent credential; the tenancy is the identity's scope."""
+    an agent credential, and optionally `viewer_role` for a read-only identity (pair it with
+    `ScopeAuthorizer(read_only_roles=...)`); a viewer token is refused with 403 when no `viewer_role` is named,
+    never promoted to the person's role. The tenancy is the identity's scope."""
 
     async def resolve(credentials: HTTPAuthorizationCredentials | None = _credentials) -> ScopedPrincipal:
         if credentials is None or not credentials.credentials:
@@ -64,11 +73,17 @@ def principal_dependency(
         except IdentityUnavailableError as err:
             logger.warning("identity provider unavailable")
             raise HTTPException(status_code=503, detail="sign-in is unavailable") from err
+        if identity.viewer and viewer_role is None:
+            raise HTTPException(status_code=403, detail="read-only tokens are not accepted here")
+        if identity.viewer:
+            role = viewer_role
+        else:
+            role = agent_role if identity.agent else person_role
         return ScopedPrincipal(
             scope=identity.scope,
             actor_id=identity.actor_id,
             actor_kind=ActorKind.agent if identity.agent else ActorKind.human,
-            role=agent_role if identity.agent else person_role,
+            role=role,
             ai_assisted=identity.agent,
         )
 
