@@ -32,6 +32,7 @@ agent-kit-new = "agent_kit.instantiate:main"
 
 [project.entry-points."agent_kit.agents"]
 openai_compatible = "agent_kit.plugins.openai_compatible:build"
+letta_channel = "agent_kit.plugins.letta_channel:build"
 
 [dependency-groups]
 dev = [
