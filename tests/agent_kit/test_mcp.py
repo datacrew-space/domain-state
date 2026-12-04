@@ -23,7 +23,7 @@ from agent_kit.mcp import CALL_ID_META_KEY, McpConfigError, McpEndpoint, McpSett
 from agent_kit.port import RemoteTools, TurnInput
 from agent_kit.testing import Callback, FakeAgent, scripted_reply
 from agent_kit.tools import AppToolSurface, derive_tools
-from agent_kit.turns import TurnConfig, TurnRunner
+from agent_kit.turns import TurnConfig, TurnRunner, TurnStream
 from domain_state.types import ActorKind
 from tests.agent_kit.test_http_credentials import (
     REFUSALS,
@@ -119,9 +119,13 @@ class Setup:
     runner: TurnRunner
     held: Held
     client: httpx.AsyncClient
-    run_id: str
+    stream: TurnStream
     app: Any
     surface: SlowSurface
+
+    @property
+    def run_id(self) -> str:
+        return self.stream.run_id
 
     def mcp(self, token: str | None = None, room: str | None = None) -> Mcp:
         return Mcp(self.client, f"/mcp/room/{room or self.world.room}", self.held.token() if token is None else token)
@@ -130,12 +134,9 @@ class Setup:
         return f"/rooms/{self.world.room}{tail}"
 
     async def wait_for_end(self) -> None:
-        async def wait() -> None:
-            while (await self.world.runs())[0]["status"] == "running":  # noqa: ASYNC110 - polls the store
-                await asyncio.sleep(0.005)
-
         self.held.gate.set()
-        await asyncio.wait_for(wait(), TIMEOUT)
+        await asyncio.wait_for(self.stream.wait(), TIMEOUT)
+        assert (await self.world.runs())[0]["status"] != "running"
 
     async def notes(self) -> list[dict[str, Any]]:
         return (await self.world.state())["notes"]
@@ -171,7 +172,7 @@ async def setup(world, runners):
     ):
         stream = await runner.start("room", world.room, OWNER, TurnInput(text="go"))
         await held.arrivals(1)
-        yield Setup(world, runner, held, c, stream.run_id, app, surface)
+        yield Setup(world, runner, held, c, stream, app, surface)
         held.gate.set()
         await asyncio.wait_for(stream.wait(), TIMEOUT)
 
@@ -303,7 +304,7 @@ async def test_a_credential_cannot_be_used_on_another_aggregates_mcp_url(setup):
     assert_uniform_refusal(await setup.client.post("/mcp/ghost/x", headers=setup.mcp().headers(), json={}))
 
 
-async def test_a_store_that_does_not_answer_is_a_503_and_not_a_refusal(world, runners):
+async def test_a_store_that_does_not_answer_is_a_503_and_not_a_refusal(world, runners, monkeypatch):
     agent, held = holding_agent()
     runner, app, _ = build(world, runners, agent, store_deadline=timedelta(milliseconds=50))
     original = world.service.get
@@ -316,12 +317,10 @@ async def test_a_store_that_does_not_answer_is_a_503_and_not_a_refusal(world, ru
                 await asyncio.Event().wait()
             return await original(type_name, aggregate_id, principal, *args, **kwargs)
 
-        world.service.get = hang  # type: ignore[method-assign]
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(world.service, "get", hang)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://app.test") as client:
                 response = await Mcp(client, f"/mcp/room/{world.room}", held.token()).post("tools/list")
-        finally:
-            world.service.get = original  # type: ignore[method-assign]
         held.gate.set()
         await asyncio.wait_for(stream.wait(), TIMEOUT)
     assert response.status_code == 503

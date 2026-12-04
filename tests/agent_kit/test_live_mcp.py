@@ -111,15 +111,16 @@ async def test_the_sdk_client_reads_and_writes_through_the_endpoint_attributed_t
 async def test_the_sdk_client_is_refused_without_a_live_credential(served, mode):
     held: dict[str, RemoteTools] = {}
     gate = asyncio.Event()
+    arrived = asyncio.Event()
 
     async def harness(tools: RemoteTools) -> None:
         held["tools"] = tools
+        arrived.set()
         await gate.wait()
 
     world, runner, _ = await served([Callback(harness), *scripted_reply("done")])
     stream = await runner.start("room", world.room, OWNER, TurnInput(text="go"))
-    while "tools" not in held:  # noqa: ASYNC110 - no event to wait on
-        await asyncio.sleep(0.01)
+    await asyncio.wait_for(arrived.wait(), DEADLINE)
     tools = held["tools"]
     token = tools.credential.get_secret_value()
 
