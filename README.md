@@ -9,6 +9,16 @@ agents both work on, changed only through small typed operations.
 
 Status: pre-release, built from dry runs against bid-buddy, the onlyalix blog and Pattern Hunter.
 
+## Install
+
+```
+pip install "domain-state @ git+https://github.com/datacrew-space/domain-state"
+```
+
+Python 3.13 or newer. Optional extras: `[fastapi]`, `[postgres]`, `[mongo]`, `[mdrag]`, `[agent-kit]`. Licensed under the MIT License (see
+[`LICENSE`](LICENSE)). Some links below point at private datacrew repositories (ADRs, the server template and
+the adoption project); they exist to show provenance and will not open for outside readers.
+
 ## Where this fits
 
 - **Why, and where everything lives:** the pattern doc, [`docs/pattern.md`](docs/pattern.md) (map table: terms, dry runs, ADR-060/061, skills, template, adoption project).
