@@ -9,6 +9,12 @@
   passes it for you. A custom `SourceResolver` must accept the third argument; `FakeSourceResolver` already does.
   `DomainService.complete_pending` passes the `ctx` it was given, which may carry a system principal.
 
+### Added
+
+- `agent_kit.plugins.letta_channel` (entry point `letta_channel`): an agent behind a channel bridge runs the turn. Stateful, remote
+  tools; sends only the new input, `<app>:<conversation id>`, the MCP endpoint and the turn credential to `POST {bridge_url}/turn`
+  and reads its SSE events; fixed error messages, deadlines, cancellation by closing the stream (contract section 9a, #47).
+
 ### Changed
 
 - `MongoStore`: one deadline now covers a whole transaction call, retries included (`timeout_ms`, was only per command: a commit with a dead connection took 69 s with 2.5 s configured). A commit that reaches the deadline after it was sent is `MongoCommitUnknownError`, never a connection failure. Named errors carry no driver error as `__cause__` or `__context__`. `setup()` that runs out of time building an index raises the new `MongoSetupTimeoutError` instead of `MongoConnectionError`. The `mongo` extra now needs `pymongo>=4.17` (was 4.13): from 4.17.0 `with_transaction` stops at the deadline, before that it kept re-running a failing commit for 120 s. CI runs the Mongo cases on 4.17.0, the floor.
