@@ -35,7 +35,7 @@ class Settings:
     agent: Mapping[str, Any] = field(default_factory=lambda: {"plugin": DEFAULT_AGENT_PLUGIN, **DEFAULT_ENDPOINT})
     """What `agent_kit.plugins.load_agent` takes: `plugin` names the plugin, the rest is its own settings."""
     auth: str = ""
-    """The identity provider's name (an entry point of the group `app.identity`). There is no default: an empty
+    """The identity provider's name (an entry point of the group `agent_kit.identity`). There is no default: an empty
     name stops the start, so the local development issuer is never active by accident."""
     auth_options: Mapping[str, str] = field(default_factory=dict)
     """`audience`, `issuer` and `jwks_url`, for providers that take them."""

@@ -8,9 +8,9 @@ import pytest
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 
+from agent_kit.identity import LocalIdentity, LocalIssuer  # noqa: E402
 from agent_kit.plugins import load_agent  # noqa: E402
 
-from app.identity_local import LocalIdentity, LocalIssuer  # noqa: E402
 from app.main import build_app, open_store  # noqa: E402
 from app.settings import Settings  # noqa: E402
 from tests.fake_openai import build_fake_openai  # noqa: E402

@@ -17,9 +17,10 @@ DOMAIN_NAME = "__APP_NAME__"
 
 OWNER = "owner"
 AGENT = "agent:author"
+VIEWER = "viewer"
 SYSTEM = "system"
 
-domain = Domain(DOMAIN_NAME, roles=[OWNER, AGENT, SYSTEM])
+domain = Domain(DOMAIN_NAME, roles=[OWNER, AGENT, VIEWER, SYSTEM])
 
 
 class Entry(Item):

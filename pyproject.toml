@@ -3,7 +3,7 @@ name = "domain-state"
 version = "0.0.1"
 description = "Specification and base implementation of domain state that agents and humans maintain through a FastAPI API"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 license = "MIT"
 dependencies = [
     "pydantic>=2.12",
@@ -14,7 +14,7 @@ fastapi = ["fastapi>=0.136.0", "httpx>=0.27.0"]
 postgres = ["asyncpg>=0.30.0"]
 mongo = ["pymongo>=4.17,<5"]
 mdrag = ["httpx>=0.27.0"]
-agent-kit = ["fastapi>=0.136.0", "httpx>=0.27.0"]
+agent-kit = ["fastapi>=0.136.0", "httpx>=0.27.0", "pyjwt[crypto]>=2.8", "crew-auth>=0.4.0"]
 # The MCP endpoint (agent_kit.mcp). The ceiling is a major version: 2.x replaced the 1.x low-level server API
 # (`Server(on_call_tool=...)`, `StreamableHTTPSessionManager`) this serialisation is written against. Lift it by
 # running the MCP tests against the next major.
@@ -34,6 +34,13 @@ agent-kit-new = "agent_kit.instantiate:main"
 openai_compatible = "agent_kit.plugins.openai_compatible:build"
 letta_channel = "agent_kit.plugins.letta_channel:build"
 
+# Identity providers, chosen by APP_AUTH. `dc-auth` is the earlier name of `crew-auth`, kept so a deployment that
+# sets it keeps working.
+[project.entry-points."agent_kit.identity"]
+local = "agent_kit.identity.local:build"
+crew-auth = "agent_kit.identity.crew:build"
+dc-auth = "agent_kit.identity.crew:build"
+
 [dependency-groups]
 dev = [
     "domain-state[fastapi,postgres,mongo,mdrag,agent-kit,agent-kit-mcp]",
@@ -46,6 +53,13 @@ dev = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# TEMPORARY PIN. crew-auth (the organisation's token verification and JWKS package) is private and has no release on
+# the private index yet, so uv takes it by git at one commit: origin/main when this was written (0.4.0). Lifting
+# condition: when crew-auth is released to the private index, delete this table and raise `crew-auth>=` in the
+# agent-kit extra to the released version. pip ignores this table: install crew-auth by hand first, or use uv.
+[tool.uv.sources]
+crew-auth = { git = "https://github.com/datacrew-space/crew-auth.git", rev = "6ab5a2479eb3174bdedb6708a24b6ac42b434767" }  # pragma: allowlist secret (a commit sha)
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/domain_state", "src/agent_kit"]

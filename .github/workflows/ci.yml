@@ -15,6 +15,12 @@
 # printed, for the allow and deny tests. The first replica set runs with enableTestCommands so a test can
 # inject a failure with `configureFailPoint`. DOMAIN_STATE_REQUIRE_MONGO=1 makes the mongo cases fail, never
 # skip, when the server is missing.
+# Private dependency: the `agent-kit` extra installs crew-auth (datacrew-space/crew-auth), a private repository with no
+# index release yet, by git at the commit pinned in pyproject.toml. The `test` job's Install step therefore needs a
+# repository secret, GIT_DEPS_TOKEN (read access to that repository), which this file does not create. It reaches git
+# through GIT_CONFIG_COUNT/KEY/VALUE in that step's environment only: no file is written and nothing is on a command
+# line. Until the secret exists the `test` job fails red at that step. The shared `python` job runs pre-commit only and
+# installs no project, so it needs no token.
 # Caller for the shared CI. Keep the jobs you use and delete the rest.
 # Pin `uses:` and `tooling-ref` to the same reviewed commit SHA of datacrew-space/ci-workflows
 # (change both together when you bump). A bump is then one reviewed change per repository.
@@ -141,12 +147,35 @@ jobs:
           "$MONGOD" --replSet rsauth --keyFile "$RUNNER_TEMP/mongo-auth.key" --bind_ip 127.0.0.1 --port 27019 \
               --dbpath "$RUNNER_TEMP/mongo-auth" --logpath "$RUNNER_TEMP/mongo-auth.log" --fork >/dev/null
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           python-version: "3.13"
 
-      - name: Install
-        run: pip install -e ".[dev]"
+      # The only step that sees the token (see the note at the top of this file). The expression is empty for a
+      # fork's pull request, which therefore fails red here by design. NEVER switch this workflow to
+      # `pull_request_target` or give a later step the secret.
+      # uv, not pip: the crew-auth pin lives in pyproject.toml's `[tool.uv.sources]`, which pip ignores. The
+      # environment is put first on PATH, so the steps below keep calling `pytest`.
+      - name: Install (the only step with the private-dependency token)
+        env:
+          GIT_DEPS_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GIT_DEPS_TOKEN || '' }}
+        run: |
+          if [ -z "$GIT_DEPS_TOKEN" ]; then
+            echo "::error::no GIT_DEPS_TOKEN: it is not set, or this is a pull request from a fork (forks get no secrets). It must read datacrew-space/crew-auth"
+            exit 1
+          fi
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="url.https://x-access-token:${GIT_DEPS_TOKEN}@github.com/datacrew-space/.insteadOf"
+          export GIT_CONFIG_VALUE_0="https://github.com/datacrew-space/"
+          uv venv "$RUNNER_TEMP/venv" --python 3.13
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install -e ".[dev]"
+          # Nothing may have written the token to disk: git config, uv's cache, the checkout, the environment.
+          if grep -rIlF -- "$GIT_DEPS_TOKEN" "$HOME/.gitconfig" "$HOME/.cache/uv" "$GITHUB_WORKSPACE" 2>/dev/null; then
+            echo "::error::the token was written to the files listed above"
+            exit 1
+          fi
 
       - name: Initiate the MongoDB replica set
         run: |
@@ -227,7 +256,7 @@ jobs:
         run: |
           # Without this, tee's exit code would hide a failing pytest.
           set -o pipefail
-          pip install "pymongo==4.17.0"
+          uv pip install "pymongo==4.17.0"
           python -c "import pymongo; assert pymongo.version == '4.17.0', pymongo.version"
           # Streamed (not captured) and bounded, so a hang shows which test it is in.
           timeout 420 pytest tests -m mongo -rs -v --durations=15 2>&1 | tee "$RUNNER_TEMP/floor.log"

@@ -1,5 +1,4 @@
-"""The dc-auth provider, with the dc-auth package against a test issuer: a local key set served over HTTP.
-Skipped when the package is not installed (it is the optional `dc-auth` extra).
+"""The crew-auth provider, with crew-auth against a test issuer: a local key set served over HTTP.
 
 Tenancy and attribution come from the immutable user id and never from an email address."""
 
@@ -8,20 +7,15 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 
-pytest.importorskip("dc_auth")
-
-from fastapi import FastAPI  # noqa: E402
-
-from app.identity import IdentityConfigError, IdentityRejectedError  # noqa: E402
-from app.identity_dcauth import DcAuthIdentity, build  # noqa: E402
-from app.identity_local import LocalIssuer  # noqa: E402
-from app.settings import Settings  # noqa: E402
-from tests.support import serve  # noqa: E402
+from agent_kit.identity import IdentityConfigError, IdentityRejectedError, IdentityUnavailableError, LocalIssuer
+from agent_kit.identity.crew import CrewAuthIdentity, build
+from tests.agent_kit.serving import serve
 
 ISSUER = "https://issuer.example.test"
 AUDIENCE = "https://app.example.test"
-# dc-auth 0.3.1 still requires an email claim on an access token; this adapter must ignore it.
+# crew-auth still requires an email claim on an access token; this adapter must ignore it.
 EMAIL = {"email": "someone@example.test"}
 
 
@@ -40,7 +34,7 @@ def provider(issuer):
 
     with serve(keys) as url:
         options = {"audience": AUDIENCE, "issuer": ISSUER, "jwks_url": f"{url}/jwks.json"}
-        yield build(Settings(auth="dc-auth", auth_options=options))
+        yield build(options)
 
 
 def test_a_token_from_the_configured_issuer_is_accepted_and_scoped_to_its_user_id(provider, issuer):
@@ -67,6 +61,25 @@ def test_a_token_whose_user_id_is_an_email_is_rejected(provider, issuer):
         provider.authenticate(issuer.mint(subject="someone@example.test", extra_claims=EMAIL))
 
 
+def test_a_forged_token_signed_by_another_key_is_rejected(provider):
+    stranger = LocalIssuer(issuer=ISSUER, audience=AUDIENCE)  # same issuer name and audience, a key nobody trusts
+    with pytest.raises(IdentityRejectedError):
+        provider.authenticate(stranger.mint(subject="user-1", extra_claims=EMAIL))
+
+
+def test_an_expired_token_is_rejected(provider, issuer):
+    # crew-auth allows 60 seconds of clock skew, so "expired" is further back than that.
+    with pytest.raises(IdentityRejectedError):
+        provider.authenticate(issuer.mint(subject="user-1", ttl_seconds=-120, extra_claims=EMAIL))
+
+
+def test_a_key_set_that_cannot_be_fetched_is_unavailable_not_a_verdict_on_the_token():
+    issuer = LocalIssuer(issuer=ISSUER, audience=AUDIENCE)
+    unreachable = build({"audience": AUDIENCE, "issuer": ISSUER, "jwks_url": "http://127.0.0.1:9/jwks.json"})
+    with pytest.raises(IdentityUnavailableError):
+        unreachable.authenticate(issuer.mint(subject="user-1", extra_claims=EMAIL))
+
+
 def test_a_token_for_another_audience_is_rejected(provider):
     other = LocalIssuer(issuer=ISSUER, audience="https://elsewhere.example.test")
     with pytest.raises(IdentityRejectedError):
@@ -75,16 +88,16 @@ def test_a_token_for_another_audience_is_rejected(provider):
 
 def test_the_audience_is_required():
     with pytest.raises(IdentityConfigError):
-        build(Settings(auth="dc-auth", auth_options={}))
+        build({})
 
 
 def test_an_issuer_without_its_key_set_url_is_refused():
     with pytest.raises(IdentityConfigError):
-        build(Settings(auth="dc-auth", auth_options={"audience": AUDIENCE, "issuer": ISSUER}))
+        build({"audience": AUDIENCE, "issuer": ISSUER})
 
 
 class StubVerifier:
-    """Stands in for dc-auth's verifier, to give the adapter claims the installed version cannot produce."""
+    """Stands in for crew-auth's verifier, to give the adapter claims the installed version cannot produce."""
 
     def __init__(self, **claims) -> None:
         self.claims = SimpleNamespace(**claims)
@@ -94,7 +107,7 @@ class StubVerifier:
 
 
 def authenticate(**claims):
-    return DcAuthIdentity(StubVerifier(**claims)).authenticate("token")
+    return CrewAuthIdentity(StubVerifier(**claims)).authenticate("token")
 
 
 @pytest.mark.parametrize(
@@ -104,18 +117,18 @@ def authenticate(**claims):
 )
 def test_a_user_id_that_is_blank_not_text_or_email_like_is_refused(user_id):
     with pytest.raises(IdentityRejectedError):
-        authenticate(user_id=user_id, token_type="access", email="x@example.test")
+        authenticate(user_id=user_id, token_type="access_token", user_id_immutable=True)
 
 
 def test_a_claims_object_that_says_the_user_id_is_not_immutable_is_refused():
     with pytest.raises(IdentityRejectedError):
-        authenticate(user_id="user-1", token_type="access", user_id_immutable=False)
+        authenticate(user_id="user-1", token_type="access_token", user_id_immutable=False)
 
 
 def test_a_claims_object_that_says_the_user_id_is_immutable_is_accepted_with_no_email():
-    identity = authenticate(user_id="user-1", token_type="access", user_id_immutable=True)
+    identity = authenticate(user_id="user-1", token_type="access_token", user_id_immutable=True)
     assert (identity.actor_id, identity.scope) == ("user-1", "user-1")
 
 
 def test_a_credential_token_type_marks_an_agent():
-    assert authenticate(user_id="user-1", token_type="credential").agent is True
+    assert authenticate(user_id="user-1", token_type="credential", user_id_immutable=True).agent is True

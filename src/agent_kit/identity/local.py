@@ -1,25 +1,36 @@
-"""The built-in identity provider, for development and tests: a test issuer that signs tokens with a key it made
-at start and serves the public half as a key set. No account, no network.
+"""The built-in identity provider, for development and tests: a test issuer that signs tokens with a key it made at
+start and publishes the public half as a key set. No account, no network beyond this machine's loopback.
 
-It checks tokens the way a real deployment's issuer is checked (RS256, a pinned issuer and audience, a required
-expiry, `typ: at+jwt`), so what passes here passes the same rules elsewhere. It is not for production: its
-minting route is open to local callers, and its key lives only as long as the process.
+Tokens are verified by crew-auth, as a real deployment's issuer is (RS256, a pinned issuer and audience, a required
+expiry, `typ: at+jwt`), so what passes here passes the same rules elsewhere. This module signs; it never verifies.
+It reaches crew-auth through a key-set URL, so the issuer also serves its key set on a private loopback port. It is
+not for production: its minting route is open to local callers, and its key lives only as long as the process.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import threading
 import time
 import uuid
+from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import jwt
+from crew_auth import IssuerConfig, TokenInvalidError, TrustStoreUnavailableError, Verifier
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.identity import Identity, IdentityProvider, IdentityRejectedError, require_stable_id
-from app.settings import Settings
+from agent_kit.identity.port import (
+    Identity,
+    IdentityProvider,
+    IdentityRejectedError,
+    IdentityUnavailableError,
+    require_stable_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +40,12 @@ TOKEN_TYPE = "at+jwt"
 DEFAULT_TTL_SECONDS = 3600
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 """Both the connection's address and the `Host` header's name must be one of these."""
-_REQUIRED_CLAIMS = ["exp", "iss", "aud", "sub", "jti"]
 TENANT_CLAIM = "tenant"
 """Optional: a tenancy shared by several subjects (a person and the agent credentials made for them). Without it
 the scope is the subject. Never an email."""
+VIEWER_CLAIM = "viewer"
+"""Optional, true only as the boolean `true`: the token grants read access only."""
+KEY_SET_PATH = "/jwks.json"
 
 
 class LocalIssuer:
@@ -51,12 +64,20 @@ class LocalIssuer:
         """The public key set, in the shape an issuer publishes at its key-set URL."""
         return self._jwks
 
+    def sign(self, claims: Mapping[str, Any], *, headers: Mapping[str, Any] | None = None) -> str:
+        """`claims` signed with this issuer's key, exactly as given. The header defaults to this key's id and
+        `typ: at+jwt`; `headers` override it. `mint` is the usual way; this is for a caller that must shape a token
+        `mint` would not make (a test of what a verifier refuses)."""
+        head = {"kid": self.key_id, "typ": TOKEN_TYPE, **(headers or {})}
+        return jwt.encode(dict(claims), self._key, algorithm="RS256", headers=head)
+
     def mint(
         self,
         *,
         subject: str,
         tenant: str | None = None,
         agent: bool = False,
+        viewer: bool = False,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         extra_claims: dict[str, Any] | None = None,
     ) -> str:
@@ -71,11 +92,46 @@ class LocalIssuer:
             "iat": now,
             "exp": now + ttl_seconds,
             "agent": agent,
+            VIEWER_CLAIM: viewer,
         }
         if tenant is not None:
             claims[TENANT_CLAIM] = tenant
         claims.update(extra_claims or {})
-        return jwt.encode(claims, self._key, algorithm="RS256", headers={"kid": self.key_id, "typ": TOKEN_TYPE})
+        return self.sign(claims)
+
+
+class _KeySetServer:
+    """Serves one issuer's key set on a free port of the loopback interface, for crew-auth to fetch."""
+
+    def __init__(self, issuer: LocalIssuer) -> None:
+        body = json.dumps(issuer.jwks()).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (the name http.server dispatches on)
+                if self.path != KEY_SET_PATH:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (the base class's signature)
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, name="local-key-set", daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}{KEY_SET_PATH}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
 
 
 class LocalIdentity(IdentityProvider):
@@ -85,27 +141,33 @@ class LocalIdentity(IdentityProvider):
             "machine's loopback address can get a token; set APP_AUTH to a real provider for a deployment"
         )
         self.issuer = issuer
-        self._keys = jwt.PyJWKSet.from_dict(issuer.jwks())
+        self._key_set = _KeySetServer(issuer)
+        # Local tokens carry no email, so the entry accepts a subject without one; `require_stable_id` still refuses
+        # an email-like id, which is the rule that matters.
+        trusted = IssuerConfig(
+            issuer=issuer.issuer, jwks_url=self._key_set.url, audience=issuer.audience, allow_email_subject=True
+        )
+        self._verifier = Verifier([trusted])
+
+    def close(self) -> None:
+        """Stop serving the key set. The provider cannot verify afterwards."""
+        self._key_set.close()
 
     def authenticate(self, token: str) -> Identity:
         try:
-            header = jwt.get_unverified_header(token)
-            if header.get("typ") != TOKEN_TYPE:
-                raise IdentityRejectedError("not an access token")
-            key = self._keys[header.get("kid", "")].key
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=["RS256"],
-                audience=self.issuer.audience,
-                issuer=self.issuer.issuer,
-                options={"require": _REQUIRED_CLAIMS},
-            )
-        except (jwt.PyJWTError, KeyError) as err:
+            claims = self._verifier.verify(token)
+        except TrustStoreUnavailableError as err:
+            raise IdentityUnavailableError("the local key set could not be fetched") from err
+        except TokenInvalidError as err:
             raise IdentityRejectedError("token failed verification") from err
-        actor_id = require_stable_id(claims["sub"])
-        scope = require_stable_id(claims[TENANT_CLAIM]) if TENANT_CLAIM in claims else actor_id
-        return Identity(actor_id=actor_id, scope=scope, agent=claims.get("agent") is True)
+        actor_id = require_stable_id(claims.sub)
+        scope = require_stable_id(claims.raw[TENANT_CLAIM]) if TENANT_CLAIM in claims.raw else actor_id
+        return Identity(
+            actor_id=actor_id,
+            scope=scope,
+            agent=claims.raw.get("agent") is True,
+            viewer=claims.raw.get(VIEWER_CLAIM) is True,
+        )
 
     def routes(self) -> APIRouter:
         router = APIRouter()
@@ -155,8 +217,7 @@ def _is_local(request: Request) -> bool:
     return request.client is not None and request.client.host in _LOOPBACK_HOSTS
 
 
-def build(settings: Settings) -> LocalIdentity:
-    options = settings.auth_options
+def build(options: Mapping[str, str]) -> LocalIdentity:
     return LocalIdentity(
         LocalIssuer(issuer=options.get("issuer", DEFAULT_ISSUER), audience=options.get("audience", DEFAULT_AUDIENCE))
     )

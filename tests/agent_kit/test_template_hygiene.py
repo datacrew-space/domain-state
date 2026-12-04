@@ -25,17 +25,9 @@ PRIVATE_NAMES = re.compile(
     r"trigger\.dev|langfuse|hector|tailscale|\.ts\.net|\b192\.168\.|\b10\.\d+\.\d+\.\d+\b",
     re.IGNORECASE,
 )
-"""The optional sign-on package is named only where it is used: its adapter, the extra that installs it, and prose
-about that extra."""
+"""The earlier sign-on package (dc-auth) is named nowhere in an app: sign-in is the imported `agent_kit.identity`,
+which is built on crew-auth."""
 DCAUTH_PATTERN = re.compile(r"dc[_-]auth|datacrew_issuer", re.IGNORECASE)
-DCAUTH_ALLOWED = {
-    "app/identity_dcauth.py",
-    "pyproject.toml",
-    "README.md",
-    ".env.example",
-    "tests/test_identity.py",
-    "tests/test_identity_dcauth.py",
-}
 
 
 def findings(root: Path) -> list[str]:
@@ -47,8 +39,8 @@ def findings(root: Path) -> list[str]:
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if PRIVATE_NAMES.search(line):
                 found.append(f"{relative}:{number}: private name")
-            if DCAUTH_PATTERN.search(line) and relative not in DCAUTH_ALLOWED:
-                found.append(f"{relative}:{number}: dc-auth outside its adapter")
+            if DCAUTH_PATTERN.search(line):
+                found.append(f"{relative}:{number}: dc-auth named in the app")
     return found
 
 
@@ -63,31 +55,18 @@ def test_the_check_finds_a_name_that_is_planted(tmp_path):
     (root / "app" / "main.py").write_text("HOST = 'https://api.datacrew.space'\n", encoding="utf-8")
     (root / "app" / "domain.py").write_text("import dc_auth\n", encoding="utf-8")
     assert sorted(findings(root)) == [
-        "app/domain.py:1: dc-auth outside its adapter",
+        "app/domain.py:1: dc-auth named in the app",
         "app/main.py:1: private name",
     ]
 
 
-def test_the_default_install_does_not_depend_on_dc_auth_or_name_an_index(tmp_path):
+def test_the_default_install_names_no_package_index_and_no_verification_library(tmp_path):
     root = tmp_path / "app"
     instantiate(root, name="notes")
     text = (root / "pyproject.toml").read_text(encoding="utf-8")
     dependencies = text.split("dependencies = [", 1)[1].split("]", 1)[0]
-    assert "dc-auth" not in dependencies
+    assert "auth" not in dependencies and "jwt" not in dependencies.lower()
     assert "index-url" not in text.lower() and "[[tool.uv" not in text and "http" not in dependencies
-
-
-def test_only_the_adapter_imports_dc_auth(tmp_path):
-    root = tmp_path / "app"
-    instantiate(root, name="notes")
-    importers = [
-        path.relative_to(root).as_posix()
-        for path in root.rglob("*.py")
-        if re.search(r"^\s*(import|from)\s+dc_auth", path.read_text(encoding="utf-8"), re.MULTILINE)
-    ]
-    assert importers == ["app/identity_dcauth.py", "tests/test_identity_dcauth.py"] or importers == [
-        "app/identity_dcauth.py"
-    ]
 
 
 @pytest.mark.skipif(
