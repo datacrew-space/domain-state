@@ -1,0 +1,39 @@
+name: Auto-merge
+
+# Copy to .github/workflows/auto-merge.yml. Pin BOTH the `uses:` ref and `tooling-ref` to the same
+# commit SHA of datacrew-space/ci-workflows. Turn on the repository setting "Allow auto-merge" first.
+# pull_request_target runs THIS file from the default branch, so a pull request cannot edit it to run
+# its own code with a write token. Do not add a checkout of the pull request here.
+#
+# `closed` is not listed: GitHub clears auto-merge when a pull request closes, and the script never
+# touches a closed one. `reopened` is, so a reopened labelled pull request is armed again.
+#
+# Deliberately no job-level `if:` and no concurrency block here: every listed event runs the reconcile,
+# which reads live state and does nothing when there is nothing to change. A skipped job could
+# displace a pending run in a concurrency group, and this layout avoids ever asking.
+
+on:
+  pull_request_target:
+    types: [labeled, unlabeled, ready_for_review, converted_to_draft, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    uses: datacrew-space/ci-workflows/.github/workflows/auto-merge.yml@bf6614864af505d3f3a7f8a61814cca637b3fbb8
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      tooling-ref: bf6614864af505d3f3a7f8a61814cca637b3fbb8
+      # label: automerge
+      # merge-method: squash                  # squash, merge or rebase
+      # runs-on: '"ubuntu-latest"'
+      app-token: true                       # recommended: the merge then emits push/PR events
+      secret-source: infisical              # or pass AUTOMERGE_APP_ID/PRIVATE_KEY as secrets
+      infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
+      infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+    secrets:
+      INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+      INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
