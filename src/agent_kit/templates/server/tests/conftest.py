@@ -9,10 +9,10 @@ from typing import Any
 
 import httpx
 import pytest
+from agent_kit.identity import LocalIdentity, LocalIssuer
 from agent_kit.plugins import load_agent
 from fastapi import FastAPI
 
-from app.identity_local import LocalIdentity, LocalIssuer
 from app.main import build_app, open_store
 from app.settings import Settings
 
