@@ -31,9 +31,7 @@ jobs:
       # merge-method: squash                  # squash, merge or rebase
       # runs-on: '"ubuntu-latest"'
       app-token: true                       # recommended: the merge then emits push/PR events
-      secret-source: infisical              # or pass AUTOMERGE_APP_ID/PRIVATE_KEY as secrets
-      infisical-domain: ${{ vars.INFISICAL_DOMAIN }}
-      infisical-project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+      secret-source: github              # or pass AUTOMERGE_APP_ID/PRIVATE_KEY as secrets
     secrets:
-      INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
-      INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+      AUTOMERGE_APP_ID: ${{ secrets.AUTOMERGE_APP_ID }}
+      AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
