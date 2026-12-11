@@ -50,13 +50,19 @@ jobs:
             - name: Checkout
               uses: actions/checkout@v4
 
-            - name: Set up Python
-              uses: actions/setup-python@v5
+            - name: Set up uv and Python
+              uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
               with:
-                  python-version: "3.12"
+                  python-version: "3.13"
 
+            # uv, not pip: the crew-auth pin lives in pyproject.toml's `[tool.uv.sources]`, which pip ignores,
+            # and crew-auth is not on PyPI. crew-auth is public, so no token is needed (and this job, which holds
+            # the publish keys, gets no extra one).
             - name: Install build and test dependencies
-              run: pip install build -e ".[dev]"
+              run: |
+                  uv venv "$RUNNER_TEMP/venv" --python 3.13
+                  echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+                  VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install "build==1.6.1" -e ".[dev]"
 
             - name: Test (Postgres cases skip here; CI runs them against a service container)
               run: pytest tests -q
