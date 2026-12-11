@@ -13,9 +13,11 @@ from fastapi import FastAPI
 from agent_kit.http.auth import (
     credential_principal_dependency,
     install_credential_handler,
+    install_delegation_handler,
     install_unparsable_body_handler,
 )
 from agent_kit.http.router import build_agent_router
+from agent_kit.port import DelegationSessions
 from agent_kit.turns import TurnRunner
 from domain_state.definition import Domain
 from domain_state.fastapi.errors import install_error_handlers
@@ -48,21 +50,28 @@ def create_user_app(
     *,
     keepalive: float = 15.0,
     poll_interval: float = 1.0,
+    delegations: DelegationSessions | None = None,
     **fastapi_kwargs: Any,
 ) -> FastAPI:
     """The domain's state routes and the turn routes, behind the host's own authentication.
+
+    `delegations` (the app's `SessionDelegations`) makes every turn carry its caller's delegated token; see
+    `build_agent_router`.
 
     `principal_dependency` turns the host's credential into a `Principal`, as for `build_router`. The tool surface
     is not bound here: a tool call is the agent's, so it runs through `create_agent_app` (contract section 6)."""
     fastapi_kwargs.setdefault("title", domain.name)
     app = FastAPI(**fastapi_kwargs)
     state = build_router(domain, service, principal_dependency)
-    turns = build_agent_router(domain, runner, principal_dependency, keepalive=keepalive, poll_interval=poll_interval)
+    turns = build_agent_router(
+        domain, runner, principal_dependency, keepalive=keepalive, poll_interval=poll_interval, delegations=delegations
+    )
     check_unique(
         route.operation_id for router in (state, turns) for route in router.routes if hasattr(route, "operation_id")
     )
     app.include_router(state)
     app.include_router(turns)
     install_error_handlers(app)
+    install_delegation_handler(app)
     domain_openapi(app, domain)
     return app

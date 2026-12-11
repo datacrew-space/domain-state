@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent_kit.port import TurnAction, TurnInput
+from agent_kit.port import DelegationSessions, DelegationUnavailableError, TurnAction, TurnInput
 from agent_kit.turns import TurnEnded, TurnRunner, TurnStarted
 from domain_state.definition import AggregateType, Domain
 from domain_state.errors import DependencyUnavailableError, DomainError, ValidationFailedError
@@ -93,8 +93,14 @@ def build_agent_router(
     *,
     keepalive: float = 15.0,
     poll_interval: float = 1.0,
+    delegations: DelegationSessions | None = None,
 ) -> APIRouter:
     """The turn routes for every aggregate type of `domain`, behind `principal_dependency`.
+
+    With `delegations`, a turn is started for the caller's session: the token of `delegations.session_for(<the
+    caller's actor_id>)` goes to the agent, and a caller with no usable session is refused (401
+    `delegation_refused`, with its reason) after the check that it may see the aggregate. Pair it with
+    `install_delegation_handler` on the app. Without it a turn carries no delegated token.
 
     `keepalive` is the idle seconds after which a stream sends a `keepalive` event; `poll_interval` is how often
     it looks for new state frames while idle. Raises `ValueError` if an aggregate has a collection or a root verb
@@ -105,7 +111,7 @@ def build_agent_router(
     ids: list[str] = []
     for at in domain.types.values():
         _check_free(at)
-        _start_route(router, domain, runner, principal_dependency, at, ids)
+        _start_route(router, domain, runner, principal_dependency, at, ids, delegations)
         _stream_route(router, domain, runner, principal_dependency, at, ids, keepalive, poll_interval)
     if len(set(ids)) != len(ids):
         raise ValueError(f"duplicate operation ids among the turn routes: {sorted(ids)}")
@@ -124,6 +130,7 @@ def _start_route(
     principal_dependency: Callable[..., Any],
     at: AggregateType,
     ids: list[str],
+    delegations: DelegationSessions | None,
 ) -> None:
     principal_t = Annotated[Principal, Depends(principal_dependency)]
     name = at.name
@@ -161,14 +168,19 @@ def _start_route(
                 raise ValidationFailedError(
                     "a turn needs text, actions, or both", field="text", hint="Send text, actions, or both."
                 ) from err
-            stream = await runner.start(
-                name,
-                aggregate_id,
-                principal,
-                turn,
-                conversation_ref=body.conversation_ref,
-                op_id=op_id,
-            )
+            try:
+                session = delegations.session_for(principal.actor_id) if delegations is not None else None
+                stream = await runner.start(
+                    name,
+                    aggregate_id,
+                    principal,
+                    turn,
+                    conversation_ref=body.conversation_ref,
+                    op_id=op_id,
+                    delegation=session,
+                )
+            except DelegationUnavailableError as err:
+                raise DependencyUnavailableError("the user's delegated token could not be checked in time") from err
             first = await anext(stream, None)
             record = await _run_record(runner, name, aggregate_id, stream.run_id)
         except TimeoutError as err:
