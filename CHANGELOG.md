@@ -11,6 +11,10 @@
 
 ### Added
 
+- `domain_state.caller_skill.CallerSkill` (#118): an app's committed skill for its callers. It takes the domain, a hand-written
+  guide, the output path, a function returning the served OpenAPI and the path prefixes to leave out; the guide names routes
+  by operation id (`{{op:name}}`, `{{app:id}}`), and `python -m <app module> --check` exits 1 when the file is missing or stale.
+
 - `agent_kit.plugins.letta_channel` (entry point `letta_channel`): an agent behind a channel bridge runs the turn. Stateful, remote
   tools; sends only the new input, `<app>:<conversation id>`, the MCP endpoint and the turn credential to `POST {bridge_url}/turn`
   and reads its SSE events; fixed error messages, deadlines, cancellation by closing the stream (contract section 9a, #47).
