@@ -36,6 +36,7 @@ Normative requirements live in `docs/spec.md` (R-numbers). This file fixes the l
 | `testing/conformance.py` | HTTP black-box conformance suite | section 12 |
 | `audit.py` | brownfield OpenAPI audit: level report against the spec | section 11 |
 | `skillgen.py` | render a per-domain agent skill from a `Domain` | R33, R34 |
+| `caller_skill.py` | an app's committed caller skill: the domain skill with a hand-written guide, and `--check` | R34 |
 
 ## Decisions the spec leaves open
 
@@ -90,6 +91,7 @@ domain_state.fastapi.router:  build_router;  .errors: install_error_handlers, Er
 domain_state.testing.conformance: ConformanceProfile, run_conformance (pytest-friendly)
 domain_state.audit:      audit_openapi(spec: dict) -> AuditReport
 domain_state.skillgen:   render_agent_skill(domain) -> str
+domain_state.caller_skill: CallerSkill(domain, guide_path, skill_path, served_openapi, leave_out, command)
 ```
 
 ## Generated HTTP surface (per aggregate type `T` with path `ts`, per item collection `c`)
@@ -197,6 +199,7 @@ Choices made while building `testing/conformance.py`, `testing/pytest_plugin.py`
 - **Mutation tests prove each check can fail.** `tests/conformance/test_mutations.py` wraps a conforming app in HTTP proxies that each reintroduce one bug: last-writer-wins (fails 1, 10), missing version treated as current (2), guarded write retried as owner (3), fresh op_id per request (5, 9), attribution from the body (6), other-scope reads served as owner (8), newest frame dropped from deltas (13). A pass-through proxy passes everything, so the proxy is not the failure.
 - **pytest adapter.** `make_conformance_tests(setup)` returns one test parametrised per check; `setup()` returns `(target, profile)` and runs per check, for isolation. It runs checks with `asyncio.run`, so a domain repo needs no pytest-asyncio.
 - **skillgen.** `render_agent_skill(domain, openapi=None)` builds the OpenAPI with the FastAPI adapter when not given, and renders operation tables from the OpenAPI (so tool names are the router's operation ids) and everything else from the Domain: field classes (only fields an agent must treat differently: guarded, derived, immutable, lifecycle, role-restricted or ref fields; R34 keeps full field lists in the schemas), lifecycles with `sets`, verbs with roles and elevation, guards and item hooks, views with `depends_on`, and the whole error registry with HTTP status and retryability read from the `DomainError` subclasses. Output is deterministic; the estimate golden lives in `tests/golden/` and is refreshed with `UPDATE_GOLDEN=1`.
+- **caller_skill.** `CallerSkill` is what an app's `skill.py` holds: it renders `render_agent_skill` for the OpenAPI the app serves (without `/` and the `leave_out` path prefixes) and places the app's guide ahead of "## Aggregate types". The guide names routes by operation id, `{{op:name}}` for `<domain>_<name>` and `{{app:id}}` for a hand-written route, and an id the app does not serve raises `UnknownOperationError`. `main(["--check"])` returns 1 when the committed file is missing or stale.
 
 ## Gap-closing decisions
 
