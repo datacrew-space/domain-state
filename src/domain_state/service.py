@@ -70,6 +70,7 @@ from domain_state.ports import (
     Authorizer,
     Clock,
     Commit,
+    CreationPolicy,
     EventSink,
     EventSinkHandler,
     IdFactory,
@@ -128,6 +129,7 @@ class DomainService:
         turn_ttl: timedelta = DEFAULT_TURN_TTL,
         ref_resolver: RefResolver | None = None,
         max_list_limit: int = MAX_LIST_LIMIT,
+        creation_policy: CreationPolicy | None = None,
     ) -> None:
         self.domain = domain
         self.store = store
@@ -144,6 +146,7 @@ class DomainService:
         self.turn_ttl = turn_ttl
         self.ref_resolver = ref_resolver
         self.max_list_limit = max_list_limit
+        self.creation_policy = creation_policy
         self._outbox_store: OutboxStore | None = store if isinstance(store, OutboxStore) else None
 
     # --- loading and checks --------------------------------------------------------------------
@@ -251,9 +254,11 @@ class DomainService:
 
     @staticmethod
     def _owner_of_new(work: _Working) -> str | None:
-        """Who owns an aggregate this commit creates: the person who made it, by their verified `actor_id`. An
-        agent, system or link principal owns nothing, so what they create is not in anyone's list (an app that
-        wants a person to own agent-made aggregates has them created under that person's principal)."""
+        """Who owns an aggregate this commit creates: whoever the `CreationPolicy` named, else the person who made
+        it, by their verified `actor_id`. Without a policy's answer an agent, system or link principal owns nothing,
+        so what they create is not in anyone's list."""
+        if work.owner_id is not None:
+            return work.owner_id
         principal = work.ctx.principal
         return principal.actor_id if principal.actor_kind is ActorKind.human and principal.actor_id else None
 
@@ -314,7 +319,11 @@ class DomainService:
     async def create(
         self, type_name: str, data: dict[str, Any], ctx: OpContext, *, scope_id: str | None = None
     ) -> MutationResult:
-        """Create an aggregate (commutative). Replaying the op_id returns the same aggregate."""
+        """Create an aggregate (commutative). Replaying the op_id returns the same aggregate.
+
+        A `creation_policy` may name another owner than the actor and give the server items to write with it, in
+        this one commit; see `CreationPolicy`. The owner is not part of the op_id's identity: a replay returns the
+        first result, whoever the policy would name now."""
         at = self.domain.type(type_name)
         meta = AggregateMeta(type=type_name, id=None, scope_id=scope_id)
         if not await self.authorizer.can_write(ctx.principal, meta):
@@ -323,10 +332,16 @@ class DomainService:
         fingerprint = _fingerprint(ctx, {"create": data, "scope_id": scope_id})
         if not ctx.dry_run and (replay := await self._replay(key, ctx, fingerprint)) is not None:
             return replay
+        creation = None
+        if self.creation_policy is not None:
+            creation = await self.creation_policy.for_create(ctx.principal, type_name, scope_id)
         work = _Working(
             at, aggregate_id=self.ids.new_id(), state={}, version=0, ctx=ctx, now=self.clock.now(), ids=self.ids
         )
         work.create_root(data, scope_id)
+        if creation is not None:
+            work.owner_id = creation.owner_id
+            work.create_server_items(creation.items)
         await self._before_commit(work)
         result = work.result([])
         if ctx.dry_run:
@@ -707,7 +722,7 @@ class DomainService:
     async def list_own(
         self, type_name: str, principal: Principal, *, limit: int | None = None, cursor: str | None = None
     ) -> ListPage:
-        """The aggregates of `type_name` that `principal` created, newest activity first, one page at a time.
+        """The aggregates of `type_name` that `principal` owns, newest activity first, one page at a time.
 
         Found by the principal's verified `actor_id` (never an email), in the store's own query. `limit` is capped
         at `max_list_limit`; `cursor` is a previous page's `next_cursor`. The authorizer is still asked about every

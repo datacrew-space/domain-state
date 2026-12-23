@@ -65,6 +65,7 @@ from domain_state.patch import (
     value_object_type,
 )
 from domain_state.ports import (
+    CreationPolicyError,
     IdFactory,
 )
 from domain_state.refs import ItemRef, cross_ref_fields, refs_in
@@ -200,6 +201,8 @@ class _Working:
         """Cross-aggregate refs written by this request: (field, ref, item_id or None for the root). The service
         checks them against its RefResolver before commit."""
         self.verb: Verb | None = None
+        self.owner_id: str | None = None
+        """The owner a `CreationPolicy` named for the aggregate this request creates; None leaves the default."""
         self.warnings: list[str] = []
         """Warnings raised while applying (hooks); returned in the MutationResult."""
         self.completing = False
@@ -632,25 +635,57 @@ class _Working:
         self._check_changes(
             item_cls, self._defaults(item_cls), dumped, names=sorted(created.model_fields_set), creating=True
         )
-        item_id = self.ids.new_id()
+        return self._insert_item(
+            op.collection, self.ids.new_id(), dumped, parent_id=self.resolve(op.parent_id, "parent_id"), alias=op.alias
+        )
+
+    def create_server_items(self, items: Mapping[str, Sequence[Mapping[str, Any]]]) -> None:
+        """Write a `CreationPolicy`'s items into the aggregate being created. Field classes are not checked (this is
+        the server's write, as a hook's updates are); the model, refs and guards are. Frames name the request's
+        principal. Guards and hooks tell these items from a caller's by `OpContext.server_item_ids`."""
+        for collection, batch in items.items():
+            if collection not in self.at.collections:
+                raise CreationPolicyError(f"{self.at.name} has no collection {collection!r}")
+            lifecycle = self.at.collections[collection].lifecycle
+            engine_set = set(ITEM_SYSTEM_FIELDS) | ({lifecycle.field} if lifecycle is not None else set())
+            for data in batch:
+                if claimed := sorted(engine_set & data.keys()):
+                    raise CreationPolicyError(f"a server item in {collection} may not set {claimed}: the engine does")
+                item_id = self.ids.new_id()
+                ctx = self.ctx.model_copy()
+                ctx._server_item_ids = self.ctx.server_item_ids | {item_id}
+                self.ctx = ctx
+                self._insert_item(collection, item_id, data)
+
+    def _insert_item(
+        self,
+        collection: str,
+        item_id: str,
+        data: Mapping[str, Any],
+        *,
+        parent_id: str | None = None,
+        alias: str | None = None,
+    ) -> str:
+        """Add one new item: model, refs and guards are checked and one `item_created` frame is logged."""
+        item_cls = self.at.collections[collection]
         raw = {
-            **dumped,
+            **data,
             "id": item_id,
-            "position": key_between(self._last_position(op.collection), None),
-            "parent_id": self.resolve(op.parent_id, "parent_id"),
+            "position": key_between(self._last_position(collection), None),
+            "parent_id": parent_id,
         }
         if item_cls.lifecycle is not None:
             raw[item_cls.lifecycle.field] = item_cls.lifecycle.initial
         item = self._normalize_item(item_cls, raw)
-        self._check_refs(item_cls, op.collection, item, set(item))
-        if op.alias is not None:
-            if op.alias in self.aliases:
-                raise ValidationFailedError(f"alias {op.alias} used twice", field="alias")
-            self.aliases[op.alias] = item_id
-        self.state[op.collection].append(item)
-        self._sort(op.collection)
-        self._item_guards(op.collection, None, item)
-        self._emit(ItemCreated, collection=op.collection, item_id=item_id, before=None, after=item)
+        self._check_refs(item_cls, collection, item, set(item))
+        if alias is not None:
+            if alias in self.aliases:
+                raise ValidationFailedError(f"alias {alias} used twice", field="alias")
+            self.aliases[alias] = item_id
+        self.state[collection].append(item)
+        self._sort(collection)
+        self._item_guards(collection, None, item)
+        self._emit(ItemCreated, collection=collection, item_id=item_id, before=None, after=item)
         self._refresh_root()
         return item_id
 

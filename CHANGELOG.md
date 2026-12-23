@@ -11,6 +11,10 @@
 
 ### Added
 
+- `DomainService(creation_policy=)` (#122): an app's `CreationPolicy` names the `owner_id` of a new aggregate (the verified
+  person an agent creates it for) and items the server writes in the same commit (the agent's grant), while every frame
+  still names the real actor. Guards and item hooks recognise those items by `OpContext.server_item_ids`. A create that
+  no policy answers for behaves as before. See design "Addendum (2026-12-23)".
 - `domain_state.caller_skill.CallerSkill` (#118): an app's committed skill for its callers. It takes the domain, a hand-written
   guide, the output path, a function returning the served OpenAPI and the path prefixes to leave out; the guide names routes
   by operation id (`{{op:name}}`, `{{app:id}}`), and `python -m <app module> --check` exits 1 when the file is missing or stale.

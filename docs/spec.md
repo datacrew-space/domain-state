@@ -120,6 +120,8 @@ An operation that would change a field the caller's role may not write MUST be r
 
 **R21. Attribution is truthful.** `actor_kind`, `actor_id` and `ai_assisted` come from the credential, never from a request field. `actor_id` is a stable principal id, not an email: identities get renamed and merged (an anonymous visitor claims a real account), and stored history must survive that. Display names are resolved at read time. (v0.3)
 
+**R21b. Owner and actor.** Who a new aggregate is *for* MAY differ from who creates it: an agent may create it for a person whose credential the host verified. That person owns it, every frame still names the actor, and anything the server writes for the actor at creation (its access) is in the same commit. Neither the owner nor those writes come from a request field. Without such proof a non-human actor's aggregate has no owner.
+
 ## 6. Authorization and errors
 
 **R22. Credential.** The agent acts with a per-turn token scoped to one user and one aggregate scope (`agent-backed-app` rule 5). The token yields `actor_kind=agent`, `actor_role`, and `agent_run_id`. Other actor kinds: `human`, `reader` (authenticated audience writing comments), `link` (a capability link such as bid-buddy's no-login product share, limited to the ops the link grants), `system`. A single shared admin token that cannot tell actors apart fails this requirement. (v0.2)
