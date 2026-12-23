@@ -174,6 +174,8 @@ async def test_a_callers_own_item_in_that_collection_is_held_to_the_normal_rules
         ({"grants": [grant("a", id="chosen")]}, CreationPolicyError),
         ({"grants": [grant("a", position="a0")]}, CreationPolicyError),
         ({"grants": [grant("a", parent_id="x")]}, CreationPolicyError),
+        ({"grants": [grant("a", verdict="dismissed")]}, CreationPolicyError),
+        ({"grants": [grant("a", schema_version=9)]}, CreationPolicyError),
     ],
 )
 async def test_server_items_are_still_validated_and_a_bad_one_writes_nothing(every_store, items, error):

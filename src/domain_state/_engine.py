@@ -647,7 +647,7 @@ class _Working:
             if collection not in self.at.collections:
                 raise CreationPolicyError(f"{self.at.name} has no collection {collection!r}")
             lifecycle = self.at.collections[collection].lifecycle
-            engine_set = {"id", "position", "parent_id"} | ({lifecycle.field} if lifecycle is not None else set())
+            engine_set = set(ITEM_SYSTEM_FIELDS) | ({lifecycle.field} if lifecycle is not None else set())
             for data in batch:
                 if claimed := sorted(engine_set & data.keys()):
                     raise CreationPolicyError(f"a server item in {collection} may not set {claimed}: the engine does")

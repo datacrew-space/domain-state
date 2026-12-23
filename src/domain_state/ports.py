@@ -246,9 +246,10 @@ class AllowAllAuthorizer:
 
 class Creation(BaseModel):
     """What a `CreationPolicy` decided for one new aggregate. `owner_id` is the verified id of the person the record
-    is for. `items` maps a collection name to the items the server writes into it in the creating commit; their
-    fields need not be writable by the caller's role. The engine sets `id`, `position`, `parent_id` and the lifecycle
-    state itself, so an item naming one of them is refused."""
+    is for (an agent working for itself may be named, by its own `actor_id`). `items` maps a collection name to the items the server writes into it in the creating commit; their
+    fields need not be writable by the caller's role. The engine sets the system fields every item has (`id`,
+    `position`, `parent_id`, `verdict` and the rest of `ITEM_SYSTEM_FIELDS`) and the lifecycle state, so an item
+    naming one of them is refused."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
