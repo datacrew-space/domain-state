@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from domain_state.model import Verdict
 from domain_state.types import Principal
@@ -116,6 +116,14 @@ class OpContext(BaseModel):
     base_version: int | None = None
     reason: str | None = None
     dry_run: bool = False
+    _server_item_ids: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def server_item_ids(self) -> frozenset[str]:
+        """Ids of the items this request writes on the server's behalf (`CreationPolicy`), for guards and item hooks
+        that would refuse the same write from the actor. Empty for everything a caller sends. Only the engine sets
+        it: it is no constructor argument, so no request can claim it."""
+        return self._server_item_ids
 
 
 class ChangedItem(BaseModel):

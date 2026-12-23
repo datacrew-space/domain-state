@@ -339,7 +339,7 @@ class _Builder:
         self.add(
             at, "GET", f"/{at.path}", list_own, verb="list", target=name, response_model=page_model, write=False,
             summary=f"List your own {name}s, newest activity first, one page at a time.",
-            description=f"Only aggregates you created, found by your verified user id. Rows carry id, kind, created_at, "
+            description=f"Only aggregates you own, found by your verified user id. Rows carry id, kind, created_at, "
             f"updated_at and a small summary, never the {name}'s state. Follow next_cursor until it is null.",
             extension={"op": "list"},
         )  # fmt: skip
