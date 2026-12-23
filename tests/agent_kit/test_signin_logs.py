@@ -3,7 +3,7 @@ order a deployment starts it."""
 
 from __future__ import annotations
 
-import logging  # noqa: TID251 (the test attaches a handler to uvicorn's stdlib access logger)
+import logging
 from urllib.parse import parse_qs, urlsplit
 
 import httpx

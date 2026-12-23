@@ -27,3 +27,7 @@ extend = "ruff-base.toml"
 "tests/agent_kit/test_http_credentials.py" = ["TID251"]
 "tests/agent_kit/test_http_turns.py" = ["TID251"]
 "tests/agent_kit/test_turns.py" = ["TID251"]
+# Not grandfathered, and these stay when the logging package is adopted: uvicorn's access logger is a stdlib
+# logger, so the sign-in filter that redacts it, and the test that reads it, have to import `logging`.
+"src/agent_kit/signin/cookies.py" = ["TID251"]
+"tests/agent_kit/test_signin_logs.py" = ["TID251"]

@@ -131,8 +131,10 @@ def viewer_client(app, **roles):
     )
     small = FastAPI()
 
+    resolved = Depends(resolve)
+
     @small.get("/me")
-    async def me(principal: ScopedPrincipal = Depends(resolve)) -> dict[str, str]:  # noqa: B008 (a FastAPI dependency)
+    async def me(principal: ScopedPrincipal = resolved) -> dict[str, str]:
         return {"role": principal.role, "scope": principal.scope}
 
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=small), base_url=ORIGIN)
