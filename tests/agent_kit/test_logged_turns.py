@@ -277,7 +277,7 @@ async def test_refused_calls_are_counted_by_tool_and_code(world, runners, log):
 
 async def test_a_failure_while_reading_a_tool_error_does_not_fail_the_turn(world, runners, log, monkeypatch):
     def broken(result: ToolResult) -> str:
-        raise RuntimeError(MARKER)
+        raise ValueError(MARKER)
 
     monkeypatch.setattr(logged, "error_code_of", broken)
     runner = logging_runner(runners, world, FakeAgent([CallTool("add_note"), Done(conversation_ref="c")]), log)
@@ -288,7 +288,7 @@ async def test_a_failure_while_reading_a_tool_error_does_not_fail_the_turn(world
     assert end.fields["outcome"] == "completed"
     assert end.fields["tool_error_codes"] == ["add_note unknown=1"]
     [unread] = log.named("could not read a tool error for the turn record")
-    assert unread.level == "warning" and type(unread.error) is RuntimeError
+    assert unread.level == "warning" and type(unread.error) is ValueError
     assert MARKER not in log.everything()
 
 
@@ -356,6 +356,66 @@ async def test_a_log_that_raises_does_not_fail_the_turn(world, runners, caplog, 
     assert len(reports) == len(log.records), "each lost record is reported once"
     assert all(report.endswith("the log raised OSError") for report in reports)
     assert not any(MARKER in report for report in reports)
+
+
+class HangingLog(Capture):
+    """Never finishes writing `hang_on`, and notes that the write was cancelled."""
+
+    def __init__(self, hang_on: str) -> None:
+        super().__init__()
+        self.hang_on = hang_on
+        self.writing = asyncio.Event()
+        self.cancelled = False
+
+    async def _keep(self, record: Record) -> None:
+        await super()._keep(record)
+        if record.message != self.hang_on:
+            return
+        self.writing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+async def _cancel_during_write(task: asyncio.Task, log: HangingLog) -> None:
+    await asyncio.wait_for(log.writing.wait(), TIMEOUT)
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=TIMEOUT)
+    assert done and task.cancelled(), "the cancellation was swallowed"
+    assert log.cancelled
+
+
+async def test_cancelling_start_while_its_record_is_written_is_not_swallowed(world, runners):
+    log = HangingLog("turn started")
+    runner = logging_runner(runners, world, adding(), log)
+
+    await _cancel_during_write(asyncio.create_task(start(runner, world)), log)
+
+
+async def test_cancelling_the_watcher_while_the_end_record_is_written_is_not_swallowed(world, runners):
+    log = HangingLog("turn ended")
+    runner = logging_runner(runners, world, adding(), log)
+
+    await start(runner, world)
+    [watcher] = runner._watchers
+    await _cancel_during_write(watcher, log)
+
+
+async def test_cancelling_the_agent_while_its_error_is_written_is_not_swallowed():
+    log = HangingLog("model call failed")
+    agent = LoggedAgent(FakeAgent([ErrorEvent(code=AgentErrorCode.agent_failed, message="failed")]), log)
+
+    async def execute(call: ToolCall) -> ToolResult:
+        return ToolResult(content={})
+
+    async def consume() -> None:
+        tools = InlineTools(definitions=_definitions(), execute=execute)
+        async for _ in agent.run_turn(conversation_ref=None, turn=TurnInput(text="go"), tools=tools):
+            pass
+
+    await _cancel_during_write(asyncio.create_task(consume()), log)
 
 
 # --- which kind of model failure ------------------------------------------------------------------------

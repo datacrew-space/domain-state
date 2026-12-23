@@ -31,7 +31,7 @@ import asyncio
 import re
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -72,6 +72,19 @@ class TurnLog(Protocol):
     async def failure(self, message: str, error: BaseException, *, level: Level = "error", **fields: Any) -> None: ...
 
 
+async def _isolated[T](work: Coroutine[Any, Any, T]) -> T | Exception:
+    """Run `work` and return its result, or the exception it raised.
+
+    This is the single place where a failure is isolated from the turn: the app's log and the reads made only for a
+    record go through here. Cancellation is not a failure: cancelling the caller cancels `work` and raises here, and
+    any other `BaseException` that is not an `Exception` is raised too.
+    """
+    [outcome] = await asyncio.gather(work, return_exceptions=True)
+    if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+        raise outcome
+    return outcome
+
+
 class _Guarded:
     """A `TurnLog` that cannot fail its caller: a record the log raises on is dropped and reported by type only."""
 
@@ -95,10 +108,12 @@ class _Guarded:
 
     @staticmethod
     async def _write(message: str, write: Callable[[], Awaitable[None]]) -> None:
-        try:
-            await write()
-        except Exception as err:  # noqa: BLE001 (whatever the app's log raises, the turn goes on)
-            logger.warning("turn record %r was not written: the log raised %s", message, type(err).__name__)
+        async def attempt() -> None:
+            await write()  # called in here, so a log that raises before returning its coroutine is isolated too
+
+        outcome = await _isolated(attempt())
+        if isinstance(outcome, Exception):
+            logger.warning("turn record %r was not written: the log raised %s", message, type(outcome).__name__)
 
 
 @dataclass(frozen=True)
@@ -260,7 +275,7 @@ class LoggedAgent:
             try:
                 if result.is_error:
                     refused[call.call_id] = error_code_of(result)
-            except Exception as err:  # noqa: BLE001 (collecting for a record never fails the turn)
+            except (AttributeError, KeyError, TypeError, ValueError) as err:  # what reading a result's shape can raise
                 await self._records.failure("could not read a tool error for the turn record", err, level="warning")
             return result
 
@@ -385,20 +400,26 @@ class LoggedTurnRunner(TurnRunner):
             await self._records.info("turn ended", **fields)
 
     async def _snapshot(self, type_name: str, aggregate_id: str) -> Watched | None:
-        """The aggregate as the turn sees it, or None when it cannot be read (the record then says nothing about what the turn added). Reading for a record never fails the turn."""
-        try:
-            async with asyncio.timeout(self.config.store_deadline.total_seconds()):
-                state = (await self.service.get(type_name, aggregate_id, self.system_principal)).aggregate
-            return self._watch_aggregate(state)
-        except DomainError as err:
-            if err.http_status >= 500:
-                await self._records.failure("could not read the aggregate for the turn record", err, level="warning")
+        """The aggregate as the turn sees it, or None when it cannot be read (the record then says nothing about what
+        the turn added). Reading for a record never fails the turn."""
+        outcome = await _isolated(self._read_watched(type_name, aggregate_id))
+        if isinstance(outcome, DomainError):
+            if outcome.http_status >= 500:
+                await self._records.failure(
+                    "could not read the aggregate for the turn record", outcome, level="warning"
+                )
             return None
-        except Exception as err:  # noqa: BLE001 (a store driver or a model fault; recorded by type, never fails the turn)
+        if isinstance(outcome, Exception):  # a store driver or a model fault; recorded by type
             await self._records.failure(
                 "could not read the aggregate for the turn record",
-                err,
+                outcome,
                 level="warning",
                 aggregate_id=aggregate_id,
             )
             return None
+        return outcome
+
+    async def _read_watched(self, type_name: str, aggregate_id: str) -> Watched:
+        async with asyncio.timeout(self.config.store_deadline.total_seconds()):
+            state = (await self.service.get(type_name, aggregate_id, self.system_principal)).aggregate
+        return self._watch_aggregate(state)
