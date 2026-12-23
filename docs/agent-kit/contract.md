@@ -160,6 +160,10 @@ Rules:
 
 Run-record verbs registered by `register_turn_runs(at, collection="runs")`: `start_turn_run`, `bind_turn_lock` (system-only; ties the run to its lock), `finish_turn_run`, all commutative, plus a guard `turn_runs_are_system_written` refusing any change to the collection from a non-system principal (so an agent cannot edit or finish its own run).
 
+### Turn records
+
+An app that wants one start and one end record per turn builds `LoggedTurnRunner` in place of `TurnRunner` and gives it the same log as the agent wrapper: `LoggedTurnRunner(service, agent=LoggedAgent(agent, log), records=log, watch=watch, ...)`. `log` implements `TurnLog`, backed by the app's own logging package (this package depends on none). It scrubs what it writes, and `failure` records an exception's type and frames, never its message. `watch` turns an aggregate's state into `Watched`: the ids of the items a turn may add, and the content to compare, without the runs and transcript collections. A completed turn that added no such item and left that content unchanged ends as a warning. The end record is written after clients see `turn_ended`; `aclose()` waits for it. A log that raises loses that record and never fails the turn.
+
 ## 5. Transcript for stateless plugins
 
 `register_transcript(at, collection="transcript")` adds a `TranscriptItem` collection (`conversation_ref`, `run_id`, `role`, `text`, all immutable) with the verb `append_transcript` and a system-only guard. The runner reads entries for the conversation before the turn and appends the user and assistant entries after a `Done`; a failed turn writes none. Configuring a stateless agent without `transcript_collection` raises `TranscriptNotConfiguredError` at `start`. Transcript text is never logged.

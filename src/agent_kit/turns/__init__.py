@@ -2,6 +2,18 @@
 
 from agent_kit.turns.events import TurnEnded, TurnEnvelope, TurnEvent, TurnStarted
 from agent_kit.turns.locks import RenewableInMemoryTurnLock, RenewableTurnLock
+from agent_kit.turns.logged import (
+    Level,
+    LoggedAgent,
+    LoggedTurnRunner,
+    TurnLog,
+    TurnTrace,
+    Watch,
+    Watched,
+    classify_model_error,
+    error_code_of,
+    summarize_error_codes,
+)
 from agent_kit.turns.records import (
     SYSTEM_VERBS,
     TURN_KIND,
@@ -37,6 +49,9 @@ __all__ = [
     "TURN_KIND",
     "AppendTranscriptArgs",
     "FinishTurnRunArgs",
+    "Level",
+    "LoggedAgent",
+    "LoggedTurnRunner",
     "RenewableInMemoryTurnLock",
     "RenewableTurnLock",
     "StartTurnRunArgs",
@@ -50,10 +65,17 @@ __all__ = [
     "TurnEnded",
     "TurnEnvelope",
     "TurnEvent",
+    "TurnLog",
     "TurnRun",
     "TurnRunner",
     "TurnStarted",
     "TurnStream",
+    "TurnTrace",
+    "Watch",
+    "Watched",
+    "classify_model_error",
+    "error_code_of",
     "register_transcript",
     "register_turn_runs",
+    "summarize_error_codes",
 ]
