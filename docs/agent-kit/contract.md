@@ -12,7 +12,7 @@ One wheel, two import packages.
 src/domain_state/        the state core. Imports nothing from agent_kit (a test enforces it).
 src/agent_kit/
   port/                  Agent port, event union, tool-access shapes, credential port, local credential
-  turns/                 TurnRunner, run-record and transcript registration, renewable lock
+  turns/                 TurnRunner, run-record and transcript registration, renewable lock, turn records
   testing/               FakeAgent, make_agent_contract_tests, SseConnection (an ASGI client for event streams)
   tools/                 tool definitions derived from the served API description; AppToolSurface (in process)
   mcp/                   (optional, extra agent-kit-mcp) the same tools over an MCP endpoint, mount_mcp
