@@ -349,6 +349,14 @@ Every turn carries the user it runs for, whichever provider runs it. Decision re
 - **The token is a secret.** `SecretStr` throughout, `repr=False` on the fields that carry it, absent from logs, events, run records, transcripts and error text (`tests/agent_kit/test_delegated_token.py`).
 - **Deadlines.** Each call to mdrag carries the client's deadline (`HTTP_TIMEOUT_SECONDS`) and runs off the event loop.
 
+## 12. Browser sign-in (`agent_kit.signin`, #94)
+
+- Browser sign-in is the importable module `agent_kit.signin`, separate from `agent_kit.identity` and built on it and on crew-auth. A provider is an entry point of the group `agent_kit.signin` that builds a `BrowserSignIn` (`session_identity`, `allows_cookie_write`, `routes(store)`, `production_problems`) from `SignInSettings`; `APP_SIGNIN` names one and `datacrew` ships. The app passes its own `resource` to `from_environ`: `APP_SIGNIN_RESOURCE` has no default.
+- The handoff token is checked here with PyJWT pinned to RS256, not by crew-auth's `Verifier`, which refuses a bare token that is not `typ: at+jwt` on purpose (an SSO handoff shares the issuer's signing key and must not pass as an API credential). The key set is crew-auth's `JwksCache`; `CrewAuthKeys` only bounds the wait (own threads, one shared fetch, a total deadline, at most one forced refresh per interval on an unknown `kid`).
+- Order of checks on the return: the state equals this browser's cookie; the token; then the single-use record. The `jti` is a one-version aggregate created through `Store.commit` with `expected_version=None`; a `VersionConflictError` means it was used. Its scope contains an `@`, which no user id can.
+- `cookie_principal_dependency(provider, signin, ...)` takes the bearer path unchanged when the request has any `Authorization` header (a bad one never falls back to the cookie), and otherwise the cookie; a write on the cookie must pass `allows_cookie_write` (`Sec-Fetch-Site` / `Origin`).
+- No handoff token or cookie key is logged or echoed: refusals log a short reason code, and the sign-in routes redact the `token` and `state` query values in the request scope before the response starts, which is what uvicorn's access log prints.
+
 ## 13. Grants: one owner, editors by grant (`agent_kit.grants`, #128)
 
 Rule (app-baseline ADR 0001, addendum of 2026-12-23): a record has one owner, the person it is for. An editor steers it with its own token. An agent starts a record for a person only by also presenting that person's token, and that person becomes the owner. It needs the `agent-kit` extra and imports nothing from an app.
