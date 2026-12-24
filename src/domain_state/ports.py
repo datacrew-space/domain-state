@@ -244,6 +244,41 @@ class AllowAllAuthorizer:
         return True
 
 
+class Creation(BaseModel):
+    """What a `CreationPolicy` decided for one new aggregate. `owner_id` is the verified id of the person the record
+    is for (an agent working for itself may be named, by its own `actor_id`). `items` maps a collection name to the items the server writes into it in the creating commit; their
+    fields need not be writable by the caller's role. The engine sets the system fields every item has (`id`,
+    `position`, `parent_id`, `verdict` and the rest of `ITEM_SYSTEM_FIELDS`) and the lifecycle state, so an item
+    naming one of them is refused."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    owner_id: str = Field(min_length=1)
+    items: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+
+
+@runtime_checkable
+class CreationPolicy(Protocol):
+    """Optional port (`DomainService(creation_policy=...)`): who owns a new aggregate when that is not its actor, and
+    what the server writes into it at birth. Consulted by `create` only, after the authorizer allowed it.
+
+    `principal` is the verified actor, who stays the actor on every frame. The person the record is for comes from
+    what the app itself verified (their token), never from the request body. `scope_id` is the caller's input unless
+    the app fixes it (`build_router(scope_dependency=...)`), so never derive an owner from it.
+
+    Return None to keep the default (a human actor owns what they create; any other actor's record is owned by
+    nobody). Raise a `DomainError` to refuse the create: nothing is written. It may be called more than once for one
+    record (a dry run, a lost race between two requests with one op_id), so it must not write anything itself. It is
+    not consulted when an op_id is replayed: the replay returns the first result."""
+
+    async def for_create(self, principal: Principal, type_name: str, scope_id: str | None) -> Creation | None: ...
+
+
+class CreationPolicyError(ValueError):
+    """A `CreationPolicy` returned items the aggregate type cannot take: an unknown collection, or a field the engine
+    sets itself. It is a bug in the app, not in the request; nothing is written."""
+
+
 @runtime_checkable
 class EventSink(Protocol):
     """Receives frames after a successful commit (projections, SSE). With an `OutboxStore` the frames go

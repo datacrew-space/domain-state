@@ -12,7 +12,7 @@ One wheel, two import packages.
 src/domain_state/        the state core. Imports nothing from agent_kit (a test enforces it).
 src/agent_kit/
   port/                  Agent port, event union, tool-access shapes, credential port, local credential
-  turns/                 TurnRunner, run-record and transcript registration, renewable lock
+  turns/                 TurnRunner, run-record and transcript registration, renewable lock, turn records
   testing/               FakeAgent, make_agent_contract_tests, SseConnection (an ASGI client for event streams)
   tools/                 tool definitions derived from the served API description; AppToolSurface (in process)
   mcp/                   (optional, extra agent-kit-mcp) the same tools over an MCP endpoint, mount_mcp
@@ -159,6 +159,10 @@ Rules:
 `TurnStream`: `run_id`, async iterable of `TurnEvent`, `await wait() -> TurnEnded`. `TurnEvent` is the closed union `turn_started(run_id, conversation_ref)` | the six agent events | `turn_ended(run_id, status "completed"|"failed", error_code, conversation_ref)`. `subscribe()` yields `TurnEnvelope(run_id, event)` for every turn on the aggregate; the caller (route) has already checked read access. Each subscription has a bounded queue (`subscriber_queue`): a consumer that falls further behind than that is dropped, its backlog discarded, `Subscription.overflowed` set and its iteration ended; the stream route then resynchronises it the way it does a reconnecting client (`since_version` or `full`). Finished turns are forgotten by the runner when they end.
 
 Run-record verbs registered by `register_turn_runs(at, collection="runs")`: `start_turn_run`, `bind_turn_lock` (system-only; ties the run to its lock), `finish_turn_run`, all commutative, plus a guard `turn_runs_are_system_written` refusing any change to the collection from a non-system principal (so an agent cannot edit or finish its own run).
+
+### Turn records
+
+An app that wants one start and one end record per turn builds `LoggedTurnRunner` in place of `TurnRunner` and gives it the same log as the agent wrapper: `LoggedTurnRunner(service, agent=LoggedAgent(agent, log), records=log, watch=watch, ...)`. `log` implements `TurnLog`, backed by the app's own logging package (this package depends on none). It scrubs what it writes, and `failure` records an exception's type and frames, never its message. `watch` turns an aggregate's state into `Watched`: the ids of the items a turn may add, and the content to compare, without the runs and transcript collections. A completed turn that added no such item and left that content unchanged ends as a warning. The end record is written after clients see `turn_ended`; `aclose()` waits for it. A log that raises loses that record and never fails the turn.
 
 ## 5. Transcript for stateless plugins
 
