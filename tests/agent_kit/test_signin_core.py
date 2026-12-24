@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import json
 import time
-from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -15,10 +14,10 @@ from starlette.requests import Request
 from agent_kit.signin import (
     CookieInvalidError,
     CookieSigner,
-    QueryRedactingFilter,
     origin_allows,
     safe_next,
 )
+from agent_kit.signin.cookies import redact_query
 
 KEY = "k" * 40
 OTHER = "o" * 40
@@ -161,9 +160,6 @@ def test_a_cookie_write_is_allowed_only_from_this_origin(headers, allowed):
     assert origin_allows(request(headers), ORIGIN) is allowed
 
 
-def test_the_log_filter_hides_the_named_query_values_and_nothing_else():
-    record = SimpleNamespace(args=("1.2.3.4:5", "GET", "/auth/datacrew?token=aaa.bbb.ccc&state=zzz&keep=1", "1.1", 303))
-    assert QueryRedactingFilter(("token", "state")).filter(record) is True
-    text = record.args[2]
-    assert "aaa" not in text and "zzz" not in text
-    assert "token=" in text and "keep=1" in text
+def test_redacting_a_query_hides_the_named_values_and_nothing_else():
+    redacted = redact_query(b"token=aaa.bbb.ccc&state=zzz&keep=1&blank=", frozenset({"token", "state"}))
+    assert redacted == b"token=REDACTED&state=REDACTED&keep=1&blank="

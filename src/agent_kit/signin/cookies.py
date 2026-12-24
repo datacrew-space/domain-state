@@ -9,7 +9,6 @@ dropped, not even for a development server: browsers treat `http://localhost` as
 
 from __future__ import annotations
 
-import logging
 import time
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -18,6 +17,8 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import jwt
 from fastapi import Request, Response
+from fastapi.routing import APIRoute
+from starlette.types import Message, Receive, Scope, Send
 
 HOST_PREFIX = "__Host-"
 MIN_COOKIE_KEY_LENGTH = 32
@@ -143,29 +144,33 @@ def origin_allows(request: Request, origin: str) -> bool:
     return site is not None or sent is not None
 
 
-class QueryRedactingFilter(logging.Filter):
-    """Hides the value of the named query parameters in uvicorn's access-log line (its third argument is the request
-    path with the query), so a one-time sign-in token never reaches a log file. The parameter name stays."""
-
-    def __init__(self, names: Iterable[str]) -> None:
-        super().__init__()
-        self.names = frozenset(names)
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and "?" in args[2]:
-            path, _, query = args[2].partition("?")
-            query, hash_mark, fragment = query.partition("#")
-            pairs = [(k, "REDACTED" if k in self.names else v) for k, v in parse_qsl(query, keep_blank_values=True)]
-            redacted = f"{path}?{urlencode(pairs, safe='')}" + (f"#{fragment}" if hash_mark else "")
-            record.args = (*args[:2], redacted, *args[3:])
-        return True
+def redact_query(query: bytes, names: frozenset[str]) -> bytes:
+    """`query` with the value of each named parameter replaced. The names, and every other value, stay."""
+    pairs = parse_qsl(query.decode("latin-1"), keep_blank_values=True)
+    return urlencode([(k, "REDACTED" if k in names else v) for k, v in pairs]).encode("ascii")
 
 
-def hide_query_values_in_access_log(names: Iterable[str]) -> None:
-    """Install `QueryRedactingFilter` on uvicorn's access logger once. A proxy in front keeps its own log: that one is
-    not ours to filter, which is why the token is also single use and lives for minutes."""
-    access = logging.getLogger("uvicorn.access")
-    wanted = frozenset(names)
-    if not any(isinstance(f, QueryRedactingFilter) and f.names >= wanted for f in access.filters):
-        access.addFilter(QueryRedactingFilter(wanted))
+def query_hiding_route(names: Iterable[str]) -> type[APIRoute]:
+    """A route class for an endpoint that receives a one-time secret in its query. The endpoint reads the query as
+    sent; the request scope is redacted before the response starts, or before an error leaves the route. uvicorn
+    builds its access-log line from that scope at that moment, so the secret never reaches a log, whatever logger or
+    format the app uses. Only a request the route matched is covered, and a proxy in front keeps its own log: that is
+    why the token is also single use and lives for minutes."""
+    hidden = frozenset(names)
+
+    class QueryHidingRoute(APIRoute):
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            def redact() -> None:
+                scope["query_string"] = redact_query(scope["query_string"], hidden)
+
+            async def redact_then_send(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    redact()
+                await send(message)
+
+            try:
+                await super().handle(scope, receive, redact_then_send)
+            finally:
+                redact()
+
+    return QueryHidingRoute

@@ -10,10 +10,9 @@ the domain-state store, so it holds on every store.
 from agent_kit.signin.cookies import (
     CookieInvalidError,
     CookieSigner,
-    QueryRedactingFilter,
     SignedCookie,
-    hide_query_values_in_access_log,
     origin_allows,
+    query_hiding_route,
     safe_next,
 )
 from agent_kit.signin.keys import CrewAuthKeys, KeySetUnavailableError, UnknownKeyError
@@ -29,7 +28,6 @@ __all__ = [
     "CookieSigner",
     "CrewAuthKeys",
     "KeySetUnavailableError",
-    "QueryRedactingFilter",
     "SignInConfigError",
     "SignInSettings",
     "SignedCookie",
@@ -37,9 +35,9 @@ __all__ = [
     "available_signins",
     "cookie_principal_dependency",
     "from_environ",
-    "hide_query_values_in_access_log",
     "load_signin",
     "origin_allows",
     "problems",
+    "query_hiding_route",
     "safe_next",
 ]

@@ -59,8 +59,8 @@ from agent_kit.signin.cookies import (
     NO_STORE_HEADERS,
     CookieSigner,
     SignedCookie,
-    hide_query_values_in_access_log,
     origin_allows,
+    query_hiding_route,
     safe_next,
 )
 from agent_kit.signin.keys import CrewAuthKeys, KeySetUnavailableError, UnknownKeyError
@@ -213,7 +213,6 @@ class DatacrewSignIn(BrowserSignIn):
         self._keys: KeySet = keys or CrewAuthKeys(config.jwks_url)
         self._session = SignedCookie(SESSION_COOKIE, signer, purpose=SESSION_PURPOSE, max_age=config.session_seconds)
         self._state = SignedCookie(STATE_COOKIE, signer, purpose=STATE_PURPOSE, max_age=STATE_SECONDS)
-        hide_query_values_in_access_log(("token", "state"))
 
     # ---- the port ----
 
@@ -301,7 +300,7 @@ class DatacrewSignIn(BrowserSignIn):
     # ---- the routes ----
 
     def routes(self, store: Store, *, on_refusal: Callable[[str], Awaitable[None]] | None = None) -> APIRouter:
-        router = APIRouter()
+        router = APIRouter(route_class=query_hiding_route(("token", "state")))
         cfg = self.config
 
         def done(response: Response) -> Response:

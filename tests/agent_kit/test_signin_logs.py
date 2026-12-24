@@ -3,7 +3,6 @@ order a deployment starts it."""
 
 from __future__ import annotations
 
-import logging
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -25,35 +24,41 @@ from tests.agent_kit.signin_support import (
 )
 
 
-class Collect(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__()
-        self.lines: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.lines.append(record.getMessage())
-
-
-def test_the_access_log_does_not_record_the_token_or_the_state():
+@pytest.mark.parametrize("case", ["accepted", "refused-state", "overlong-token", "wrong-method", "error-in-route"])
+def test_the_access_log_does_not_record_the_token_or_the_state(capsys, monkeypatch, case):
+    """Reads what uvicorn's own access logger prints, for each way a request can leave the route."""
     port = free_port()
-    app, _plugin, issuer, _keys, _local, _store = build_signed_app(settings=signin_settings(f"http://127.0.0.1:{port}"))
-    collected = Collect()
-    access = logging.getLogger("uvicorn.access")
-    with serve(app, log_level="info", port=port) as url:
-        access.addHandler(collected)
-        try:
-            with httpx.Client(base_url=url) as client:
-                started = client.get("/auth/datacrew/start?next=/%23s=abc", follow_redirects=False)
-                state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
-                token = issuer.mint("u-ada", aud=url)
-                client.cookies.set(STATE_COOKIE, started.cookies[STATE_COOKIE])
-                client.get(f"/auth/datacrew?token={token}&state={state}", follow_redirects=False)
-        finally:
-            access.removeHandler(collected)
-    joined = "\n".join(collected.lines)
-    assert "/auth/datacrew" in joined, f"the request was not logged at all: {collected.lines}"
-    assert token not in joined and token.split(".")[1] not in joined
-    assert state not in joined
+    app, plugin, issuer, _keys, _local, _store = build_signed_app(settings=signin_settings(f"http://127.0.0.1:{port}"))
+    with serve(app, log_level="info", port=port) as url, httpx.Client(base_url=url) as client:
+        started = client.get("/auth/datacrew/start?next=/%23s=abc", follow_redirects=False)
+        state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
+        token = issuer.mint("u-ada", aud=url)
+        client.cookies.set(STATE_COOKIE, started.cookies[STATE_COOKIE])
+        if case == "refused-state":
+            state = state[::-1]
+        if case == "overlong-token":
+            token += "x" * 9000
+        if case == "error-in-route":
+
+            async def broken(_token: str) -> None:
+                raise RuntimeError("broken on purpose")
+
+            monkeypatch.setattr(plugin, "verify_handoff", broken)
+        method = "POST" if case == "wrong-method" else "GET"
+        answered = client.request(method, f"/auth/datacrew?token={token}&state={state}", follow_redirects=False)
+    expected = {
+        "accepted": 303,
+        "refused-state": 400,
+        "overlong-token": 422,
+        "wrong-method": 405,
+        "error-in-route": 500,
+    }
+    assert answered.status_code == expected[case], answered.text
+    printed = capsys.readouterr()
+    assert "/auth/datacrew?token=REDACTED&state=REDACTED" in printed.out, f"not logged as expected: {printed.out}"
+    logged = printed.out + printed.err
+    assert token not in logged and token.split(".")[1] not in logged
+    assert state not in logged
 
 
 @pytest.mark.parametrize(
