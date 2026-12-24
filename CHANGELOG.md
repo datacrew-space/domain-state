@@ -11,6 +11,10 @@
 
 ### Added
 
+- `agent_kit.grants` (#128): one owner per record and editor agents by grant. `GrantAuthorizer`, `GrantCreationPolicy`,
+  `register_grants`, `OwnerTokenMiddleware` with `verified_owner` (an agent starts a record for a person only with that
+  person's `X-Owner-Token`), the `/granted-*` and `/agent-grants/remove` routes, and `GrantlessToolSurface`. The app
+  supplies the principal dependency, the ceiling and the `GrantSearch` query (contract section 13).
 - `DomainService(creation_policy=)` (#122): an app's `CreationPolicy` names the `owner_id` of a new aggregate (the verified
   person an agent creates it for) and items the server writes in the same commit (the agent's grant), while every frame
   still names the real actor. Guards and item hooks recognise those items by `OpContext.server_item_ids`. A create that

@@ -14,6 +14,7 @@ src/agent_kit/
   port/                  Agent port, event union, tool-access shapes, credential port, local credential
   turns/                 TurnRunner, run-record and transcript registration, renewable lock, turn records
   testing/               FakeAgent, make_agent_contract_tests, SseConnection (an ASGI client for event streams)
+  grants.py              one owner per record, editors by grant, a start for a person with their token (section 13)
   tools/                 tool definitions derived from the served API description; AppToolSurface (in process)
   mcp/                   (optional, extra agent-kit-mcp) the same tools over an MCP endpoint, mount_mcp
   http/                  turn credential dependency, the agent app and the user app, turn routes and stream
@@ -355,3 +356,24 @@ Every turn carries the user it runs for, whichever provider runs it. Decision re
 - Order of checks on the return: the state equals this browser's cookie; the token; then the single-use record. The `jti` is a one-version aggregate created through `Store.commit` with `expected_version=None`; a `VersionConflictError` means it was used. Its scope contains an `@`, which no user id can.
 - `cookie_principal_dependency(provider, signin, ...)` takes the bearer path unchanged when the request has any `Authorization` header (a bad one never falls back to the cookie), and otherwise the cookie; a write on the cookie must pass `allows_cookie_write` (`Sec-Fetch-Site` / `Origin`).
 - No handoff token or cookie key is logged or echoed: refusals log a short reason code, and the sign-in routes redact the `token` and `state` query values in the request scope before the response starts, which is what uvicorn's access log prints.
+
+## 13. Grants: one owner, editors by grant (`agent_kit.grants`, #128)
+
+Rule (app-baseline ADR 0001, addendum of 2026-12-23): a record has one owner, the person it is for. An editor steers it with its own token. An agent starts a record for a person only by also presenting that person's token, and that person becomes the owner. It needs the `agent-kit` extra and imports nothing from an app.
+
+**The record.** The aggregate has `grants: list[Grant]` and is registered with `register_grants(aggregate)`, and the domain declares the role `owner`. A grantee is `kind` (`agent`), `grantee_id` (its immutable `actor_id`, never an email address or a blank-padded value) and `role` (`editor`). `register_grants` adds the verbs `grant_agent` and `remove_agent` (role `owner`) and two guards: only a person in the role `owner`, outside a turn, gives, changes or removes a grant, whichever route writes it (the one exception is the server's own grant at create, `ctx.server_item_ids`), and a grantee has at most one kept grant.
+
+**Who gets in (`GrantAuthorizer`).** A person reads and writes the records of their own scope; a role in `read_only_roles` never writes. An agent reaches a record only through a kept grant on it, and never further than `ceiling(meta)` (`Access.none`, `read` or `write`) lets the owner go now. Anything else is a 404. `scope_admits_agents` says whether a matching scope also admits an agent. The system principal and the agent of a running turn (`agent_run_id` set) skip the check, so a turn finishes even if its starter has since lost its grant. Any other principal that is not a `GrantPrincipal` is refused.
+
+**Who owns what an agent creates (`GrantCreationPolicy`).** The person whose token it presented, else the agent itself, with an editor grant for the agent in the creating commit. The agent may create only in the scope of the owner: the person whose token it presented, else itself. With `scope_admits_agents=True` it may also create in the scope its own token proves, with or without a person's token; without one, the agent is the owner.
+
+**What the app supplies.**
+
+- `DomainService(domain, store, GrantAuthorizer(grants_of=stored_grants(store), ceiling=..., scope_admits_agents=..., read_only_roles=[...]), creation_policy=GrantCreationPolicy())`.
+- A principal dependency that returns a `GrantPrincipal` (`scope` from the verified token). When `request.state` holds `OWNER_STATE_KEY`, it refuses a caller that is not an agent (`ValidationFailedError`), runs `verified_owner(verify, token, principal.actor_id)` and sets `person_id`; `OwnerTokenRefusedError` becomes `FieldNotWritableError(field=OWNER_HEADER)`, and a provider that is unreachable becomes `DependencyUnavailableError`.
+- `verify`, a `PersonVerifier` over its identity provider, returning a `Person` (`actor_id`, `scope`, `read_only`). `verified_owner` refuses a read-only token, the agent's own token and a person whose scope is not their id.
+- `document_owner_header(app, create_path)`, then `app.add_middleware(OwnerTokenMiddleware, create_path=create_path)`, added last so it is outermost. The middleware takes `X-Owner-Token` out of the request and refuses it (422) on any call but that `POST`, without `Authorization`, or twice.
+- For `mount_grant_routes(app, Grants(service, store, type_name, on_removal_failed=...), principal_dependency, path=..., summarize=...)`: a store that implements `GrantSearch.records_granting(type_name, grantee_id)`, and a callback that logs a grant that was not removed. It adds `GET /granted-{path}` and `POST /agent-grants/remove`.
+- `GrantlessToolSurface` in place of `AppToolSurface` for the app's own agent, so it is offered no tool that writes a grant.
+
+`tests/agent_kit/grants_app.py` is a complete example.

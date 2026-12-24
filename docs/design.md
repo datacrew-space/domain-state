@@ -308,3 +308,4 @@ An agent may start a record for a person the app has verified. The owner is that
 - **Replay, dry_run, import.** The op_id key and fingerprint are unchanged (actor, scope, data), so a replay returns the first result without asking the policy, even if the person's token has gone or the app would now name someone else. Two racing creates with one op_id both ask it and one wins. A dry run asks it and checks its items, and writes nothing. Import never asks it, so ownership there is as before: a human importer owns the record, any other importer's has no owner.
 - **Backfill is unchanged.** A record an agent created earlier carries no proof of who it was for, so it stays unlisted.
 - **Not here.** Grants, approvals and an authorizer that reads them belong to the app that needs them first.
+- **Since #128 (2026-12-23).** Grants and their authorizer are `agent_kit.grants` (agent-kit contract section 13), outside this core. Approvals stay with the app.
