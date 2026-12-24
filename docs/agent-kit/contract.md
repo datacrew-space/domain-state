@@ -365,7 +365,7 @@ Rule (app-baseline ADR 0001, addendum of 2026-12-23): a record has one owner, th
 
 **Who gets in (`GrantAuthorizer`).** A person reads and writes the records of their own scope; a role in `read_only_roles` never writes. An agent reaches a record only through a kept grant on it, and never further than `ceiling(meta)` (`Access.none`, `read` or `write`) lets the owner go now. Anything else is a 404. `scope_admits_agents` says whether a matching scope also admits an agent. The system principal and the agent of a running turn (`agent_run_id` set) skip the check, so a turn finishes even if its starter has since lost its grant. Any other principal that is not a `GrantPrincipal` is refused.
 
-**Who owns what an agent creates (`GrantCreationPolicy`).** The person whose token it presented, else the agent itself, with an editor grant for the agent in the creating commit. Without a person's token the agent may create only in its own id as scope; with one, only in that person's id (and, when `scope_admits_agents`, in the scope of its own token).
+**Who owns what an agent creates (`GrantCreationPolicy`).** The person whose token it presented, else the agent itself, with an editor grant for the agent in the creating commit. The agent may create only in the scope of the owner: the person whose token it presented, else itself. With `scope_admits_agents=True` it may also create in the scope its own token proves, with or without a person's token; without one, the agent is the owner.
 
 **What the app supplies.**
 
