@@ -13,7 +13,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent_kit.signin import SignInConfigError, SignInSettings
+from agent_kit.signin import from_environ as signin_from_environ
 from pydantic import SecretStr
+
+from app.domain import DOMAIN_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,9 @@ class Settings:
     turn_key: SecretStr = field(default_factory=lambda: SecretStr(secrets.token_urlsafe(48)))
     agent_id: str = "app-agent"
     """The `actor_id` the agent's writes are attributed to."""
+    signin: SignInSettings | None = None
+    """Browser sign-in (`APP_SIGNIN`, an entry point of the group `agent_kit.signin`), or None: then only bearer tokens
+    identify a caller. The sign-in code is domain-state's `agent_kit.signin`; this app only passes settings."""
 
 
 def _json_object(name: str, raw: str) -> dict[str, Any]:
@@ -93,10 +100,17 @@ def from_environ(environ: Mapping[str, str]) -> Settings:
         raise SettingsError(f"APP_TURN_KEY must be at least {MIN_TURN_KEY_LENGTH} characters")
     if not turn_key:
         logger.info("APP_TURN_KEY is not set: turn credentials are signed with a key made for this process")
+    try:
+        signin = signin_from_environ(environ, resource=DOMAIN_NAME)
+    except SignInConfigError as err:
+        raise SettingsError(str(err)) from None
+    if signin is not None and signin.key is not None and signin.key.get_secret_value() == turn_key:
+        raise SettingsError("APP_SIGNIN_COOKIE_KEY must differ from APP_TURN_KEY")
     return Settings(
         database=environ.get("APP_DATABASE") or DEFAULT_DATABASE,
         agent=agent,
         auth=auth,
         auth_options=options,
         turn_key=SecretStr(turn_key) if turn_key else SecretStr(secrets.token_urlsafe(48)),
+        signin=signin,
     )
