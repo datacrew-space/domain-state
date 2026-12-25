@@ -50,6 +50,7 @@ class MdragCredential:
 class DocumentSummary:
     id: str
     document_uid: str
+    title: str | None = None  # as mdrag sent it; None when the body carried none
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class DocumentDetail:
     id: str
     document_uid: str
     content: str
+    title: str | None = None  # as for DocumentSummary; mdrag sends "" for a deleted or purged Document
 
 
 class MdragClient:
@@ -67,26 +69,25 @@ class MdragClient:
         self._http = http
 
     async def list_documents(
-        self, credential: MdragCredential, collection_id: str, *, page: int
+        self, credential: MdragCredential, collection_id: str, *, page: int, provider_type: str | None = None
     ) -> tuple[list[DocumentSummary], int]:
-        """One page of a Collection's Documents (archived and deleted ones are not listed) and the total."""
-        body = await self._request(
-            "GET",
-            "/api/v1/documents",
-            credential,
-            params={
-                "collection_id": collection_id,
-                "page": page,
-                "page_size": LIST_PAGE_SIZE,
-                # Source Documents only, oldest first: a Document edited or added mid-scan cannot shift a page
-                # past the one being looked for. Replaces a read by `_id`, which mdrag lacks (mdrag#1923).
-                "include_annotations": "false",
-                "sort_by": "created_at",
-                "sort_order": "asc",
-            },
-        )
+        """One page of a Collection's Documents (archived and deleted ones are not listed) and the total.
+        `provider_type` narrows both to one origin (`web`, `upload`, ...)."""
+        params: dict[str, Any] = {
+            "collection_id": collection_id,
+            "page": page,
+            "page_size": LIST_PAGE_SIZE,
+            # Source Documents only, oldest first: a Document edited or added mid-scan cannot shift a page
+            # past the one being looked for. Replaces a read by `_id`, which mdrag lacks (mdrag#1923).
+            "include_annotations": "false",
+            "sort_by": "created_at",
+            "sort_order": "asc",
+        }
+        if provider_type is not None:
+            params["provider_type"] = provider_type
+        body = await self._request("GET", "/api/v1/documents", credential, params=params)
         try:
-            rows = [DocumentSummary(r["id"], r["document_uid"]) for r in body["documents"]]
+            rows = [DocumentSummary(r["id"], r["document_uid"], r.get("title")) for r in body["documents"]]
             return rows, int(body["total"])
         except (KeyError, TypeError) as exc:
             raise MdragContractError(f"GET /documents: unexpected body ({exc!r})") from exc
@@ -94,7 +95,7 @@ class MdragClient:
     async def get_document(self, credential: MdragCredential, document_uid: str) -> DocumentDetail:
         body = await self._request("GET", f"/api/v1/documents/{document_uid}", credential)
         try:
-            return DocumentDetail(body["id"], body["document_uid"], body.get("content") or "")
+            return DocumentDetail(body["id"], body["document_uid"], body.get("content") or "", body.get("title"))
         except (KeyError, TypeError) as exc:
             raise MdragContractError(f"GET /documents/{{uid}}: unexpected body ({exc!r})") from exc
 
