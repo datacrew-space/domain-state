@@ -11,6 +11,9 @@
 
 ### Added
 
+- `MdragClient.save_extracted_set` (#136): replaces the set of Extracted knowledge one run found in one source Document
+  and returns a typed row per item. A 409 or 422 from this route raises `MdragExtractedSetRefusedError` or its subclass
+  for the code, never an Annotation error.
 - `agent_kit.grants` (#128): one owner per record and editor agents by grant. `GrantAuthorizer`, `GrantCreationPolicy`,
   `register_grants`, `OwnerTokenMiddleware` with `verified_owner` (an agent starts a record for a person only with that
   person's `X-Owner-Token`), the `/granted-*` and `/agent-grants/remove` routes, and `GrantlessToolSurface`. The app
