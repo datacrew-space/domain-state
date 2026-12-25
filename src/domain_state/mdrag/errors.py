@@ -84,6 +84,53 @@ class MdragUnprocessableError(MdragRefusedError):
     permanent = True
 
 
+class MdragExtractedSetRefusedError(MdragRefusedError):
+    """409 or 422 from `PUT /extracted-knowledge/sets`: nothing of the set was saved. Raised as itself for a code
+    with no subclass below, e.g. a request that does not fit the contract (`validation_error`). The same request is
+    refused again."""
+
+    permanent = True
+
+
+class MdragExtractedSourceChangedError(MdragExtractedSetRefusedError):
+    """409 `extracted_knowledge_source_changed`: the source no longer has the content the run read.
+
+    `permanent` because re-sending the same request cannot succeed: it names the old content hash. A later save can,
+    but only as a new set, made by reading the source again."""
+
+
+class MdragExtractedQuotationNotFoundError(MdragExtractedSetRefusedError):
+    """422 `extracted_knowledge_quotation_not_found`: a support quotes text the source does not hold."""
+
+
+class MdragExtractedSourceNotUsableError(MdragExtractedSetRefusedError):
+    """422 `extracted_knowledge_source_not_usable`: the Document named as the source is not a live Source."""
+
+
+class MdragPerDocumentReadersError(MdragExtractedSetRefusedError):
+    """422 `extracted_knowledge_document_grain`: the Collection gives each Document its own readers. Save to a
+    Collection whose readers read every Document in it."""
+
+
+class MdragExtractedSecretIdentifierError(MdragExtractedSetRefusedError):
+    """422 `extracted_knowledge_identifier_holds_secret`: a field mdrag never redacts (an item key, kind,
+    registration or workflow name) holds a secret-shaped value."""
+
+
+class MdragExtractedIdCollisionError(MdragExtractedSetRefusedError):
+    """409 `extracted_knowledge_id_collision`: an item's id belongs to a Document of another type."""
+
+
+EXTRACTED_SET_ERRORS: dict[str, type[MdragExtractedSetRefusedError]] = {
+    "extracted_knowledge_source_changed": MdragExtractedSourceChangedError,
+    "extracted_knowledge_quotation_not_found": MdragExtractedQuotationNotFoundError,
+    "extracted_knowledge_source_not_usable": MdragExtractedSourceNotUsableError,
+    "extracted_knowledge_document_grain": MdragPerDocumentReadersError,
+    "extracted_knowledge_identifier_holds_secret": MdragExtractedSecretIdentifierError,
+    "extracted_knowledge_id_collision": MdragExtractedIdCollisionError,
+}
+
+
 class MdragContractError(MdragError):
     """mdrag answered 2xx with a body that is not the documented shape: the client and mdrag disagree."""
 

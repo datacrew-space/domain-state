@@ -32,4 +32,8 @@ never imports it.
   `document_uid` kept in the `MirrorLedger`, which also gives per-key mutual exclusion (`exclusive(key)`), so concurrent deliveries of one key serialise. Stale entries are dropped by commit version. An intent committed before each mdrag call lets a withdraw that overtakes a lost upsert response still find and archive the Annotation.
   Transient failures raise, so the outbox keeps the entry and `DomainService.relay_outbox` replays it; permanent
   ones (bad payload, 409, 422, `owned_kind_not_owned`, `app_credential_not_allowed_for_slug`) go to `dead_letters`, whole, and `replay_dead_letters` hands them back. `ledger` and `dead_letters` are required: `InMemoryMirrorLedger` and `InMemoryDeadLetters` are test helpers that lose state on restart, so a restarting host uses `StoreMirrorLedger(store)` and `StoreDeadLetters(store)` (SQLite or Postgres, not yet MongoDB; `ds_`-prefixed tables beside the outbox; `exclusive(key)` is a renewed, fenced lease row on both, holding no connection across the mdrag call, and it yields the `MirrorLease` that ledger writes go through; `dead_letters.replay(handler)` hands the survivors back). The domain write never fails.
+- `MdragClient.save_extracted_set(credential, request)` replaces the set of Extracted knowledge one run found in one
+  source Document (`PUT /api/v1/extracted-knowledge/sets`; `request` is the body as mdrag documents it) and returns
+  a `SavedExtractedItem` per item. A 409 or 422 is an `MdragExtractedSetRefusedError`, with a subclass per code; all
+  are `permanent`, and after `MdragExtractedSourceChangedError` only a new set, read from the source again, can succeed.
 - The actor is the stable principal id (`MirrorCaller.principal_id`), never an email.
