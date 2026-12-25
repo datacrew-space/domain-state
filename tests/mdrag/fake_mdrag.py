@@ -57,7 +57,15 @@ class FakeMdrag:
         self._clock += 1
         return self._clock
 
-    def add_document(self, text: str, *, collection_id: str = "col-1", uid: str | None = None) -> str:
+    def add_document(
+        self,
+        text: str,
+        *,
+        collection_id: str = "col-1",
+        uid: str | None = None,
+        title: str = "T",
+        provider_type: str = "upload",
+    ) -> str:
         """Add a Document; returns its Mongo `_id` (what a citation's `document_id` holds)."""
         self._next_id += 1
         mongo_id = f"{self._next_id:024x}"
@@ -66,7 +74,8 @@ class FakeMdrag:
             "id": mongo_id,
             "document_uid": uid,
             "document_type": "source",
-            "title": "T",
+            "title": title,
+            "provider_type": provider_type,
             "collection_id": collection_id,
             "content": text,
             "content_hash": f"mdrag-hash-{mongo_id[-4:]}",
@@ -143,6 +152,7 @@ class FakeMdrag:
             "document_uid": row["document_uid"],
             "document_type": row["document_type"],
             "title": row["title"],
+            "provider_type": row.get("provider_type"),
             "chunk_count": len(row.get("passages", [])),
         }
 
@@ -155,6 +165,8 @@ class FakeMdrag:
         rows = [r for r in self.rows.values() if r["collection_id"] == collection_id and not r["archived"]]
         if q.get("include_annotations", "true") == "false":
             rows = [r for r in rows if r["document_type"] != "annotation"]
+        if "provider_type" in q:
+            rows = [r for r in rows if r.get("provider_type") == q["provider_type"]]
         key = q.get("sort_by", "updated_at")
         rows.sort(
             key=lambda r: r["updated_at" if key == "updated_at" else "id"],
