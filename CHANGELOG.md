@@ -39,7 +39,7 @@
   (exchanged at sign-in through crew-auth's `DelegatedTokenClient`, refreshed in its window); each turn hands it to its provider
   (`TurnRunner.start(delegation=...)`, `InlineTools.delegated_token`, `RemoteTools.delegated_token`) and the app's API accepts it
   as the user mdrag says it belongs to. A missing, anonymous or unrefreshable token is refused (`DelegationRefusedError`, 401
-  `delegation_refused`). Provider-neutral; contract section 11. crew-auth is pinned to the head of crew-auth#22 until it merges.
+  `delegation_refused`). Provider-neutral; contract section 11. crew-auth is pinned to a commit until it has a release.
 
 ### Changed
 
