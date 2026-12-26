@@ -131,6 +131,48 @@ EXTRACTED_SET_ERRORS: dict[str, type[MdragExtractedSetRefusedError]] = {
 }
 
 
+class MdragGraphSetRefusedError(MdragRefusedError):
+    """409 or 422 from `PUT /graph-facts/sets`: nothing of the set was saved. Raised as itself for a code with no
+    subclass below, e.g. a request that does not fit the contract (`validation_error`). The same request is refused
+    again."""
+
+    permanent = True
+
+
+class MdragGraphSourceChangedError(MdragGraphSetRefusedError):
+    """409 `graph_facts_source_changed`: the source no longer has the content the run read.
+
+    `permanent` because re-sending the same request cannot succeed: it names the old content hash. A later save can,
+    but only as a new set, made by reading the source again."""
+
+
+class MdragGraphQuotationNotFoundError(MdragGraphSetRefusedError):
+    """422 `graph_facts_quotation_not_found`: a support quotes text the source does not hold."""
+
+
+class MdragGraphSourceNotUsableError(MdragGraphSetRefusedError):
+    """422 `graph_facts_source_not_usable`: the Document named as the source is not a live Source."""
+
+
+class MdragGraphPerDocumentReadersError(MdragGraphSetRefusedError):
+    """422 `graph_facts_document_grain`: the Collection gives each Document its own readers. Save to a Collection
+    whose readers read every Document in it."""
+
+
+class MdragGraphSecretIdentifierError(MdragGraphSetRefusedError):
+    """422 `graph_facts_identifier_holds_secret`: a field mdrag never redacts (a node or edge key, type, relation,
+    registration or workflow name) holds a secret-shaped value."""
+
+
+GRAPH_SET_ERRORS: dict[str, type[MdragGraphSetRefusedError]] = {
+    "graph_facts_source_changed": MdragGraphSourceChangedError,
+    "graph_facts_quotation_not_found": MdragGraphQuotationNotFoundError,
+    "graph_facts_source_not_usable": MdragGraphSourceNotUsableError,
+    "graph_facts_document_grain": MdragGraphPerDocumentReadersError,
+    "graph_facts_identifier_holds_secret": MdragGraphSecretIdentifierError,
+}
+
+
 class MdragContractError(MdragError):
     """mdrag answered 2xx with a body that is not the documented shape: the client and mdrag disagree."""
 

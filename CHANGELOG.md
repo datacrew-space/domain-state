@@ -11,6 +11,9 @@
 
 ### Added
 
+- `MdragClient.save_graph_set` (#138): replaces the set of graph facts one run found in one source Document and
+  returns a typed row per node and edge. A 409 or 422 from this route raises `MdragGraphSetRefusedError` or its
+  subclass for the code, never an Annotation or Extracted-knowledge error.
 - `MdragClient.save_extracted_set` (#136): replaces the set of Extracted knowledge one run found in one source Document
   and returns a typed row per item. A 409 or 422 from this route raises `MdragExtractedSetRefusedError` or its subclass
   for the code, never an Annotation error.
