@@ -36,4 +36,8 @@ never imports it.
   source Document (`PUT /api/v1/extracted-knowledge/sets`; `request` is the body as mdrag documents it) and returns
   a `SavedExtractedItem` per item. A 409 or 422 is an `MdragExtractedSetRefusedError`, with a subclass per code; all
   are `permanent`, and after `MdragExtractedSourceChangedError` only a new set, read from the source again, can succeed.
+- `MdragClient.save_graph_set(credential, request)` replaces the nodes and edges one run found in one source Document
+  (`PUT /api/v1/graph-facts/sets`; `request` is the body as mdrag documents it) and returns a `SavedGraphFact` per node
+  and edge. A 409 or 422 is an `MdragGraphSetRefusedError`, with a subclass per code; all are `permanent`, and after
+  `MdragGraphSourceChangedError` only a new set, read from the source again, can succeed.
 - The actor is the stable principal id (`MirrorCaller.principal_id`), never an email.

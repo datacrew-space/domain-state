@@ -1,12 +1,13 @@
 """A thin async client over the slice of mdrag's public knowledge API the extra needs.
 
 Only documented routes are called: read Documents and Passages, write and archive Annotations, save a set of
-Extracted knowledge. Every call carries the caller's credential (`MdragCredential`); the client holds none of its own,
+Extracted knowledge or of graph facts. Every call carries the caller's credential (`MdragCredential`); the client holds none of its own,
 so a credential is never shared between callers.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -15,12 +16,14 @@ import httpx
 
 from domain_state.mdrag.errors import (
     EXTRACTED_SET_ERRORS,
+    GRAPH_SET_ERRORS,
     PERMANENT_KIND_CODES,
     MdragAnnotationCollectionConflictError,
     MdragCollectionAccessDeniedError,
     MdragContractError,
     MdragCredentialRejectedError,
     MdragExtractedSetRefusedError,
+    MdragGraphSetRefusedError,
     MdragKindNotOwnedError,
     MdragKindRefusedError,
     MdragNotFoundError,
@@ -33,6 +36,12 @@ from domain_state.mdrag.errors import (
 APP_CREDENTIAL_HEADER = "X-DC-App-Credential"
 LIST_PAGE_SIZE = 100
 EXTRACTED_SETS_PATH = "/api/v1/extracted-knowledge/sets"
+GRAPH_SETS_PATH = "/api/v1/graph-facts/sets"
+# The routes that save a set whole or not at all: per path, the error for each 409/422 code and for any other.
+_SET_REFUSALS: Mapping[str, tuple[Mapping[str, type[MdragRefusedError]], type[MdragRefusedError]]] = {
+    EXTRACTED_SETS_PATH: (EXTRACTED_SET_ERRORS, MdragExtractedSetRefusedError),
+    GRAPH_SETS_PATH: (GRAPH_SET_ERRORS, MdragGraphSetRefusedError),
+}
 
 
 @dataclass(frozen=True)
@@ -89,6 +98,22 @@ class SavedExtractedItem:
     document_id: str  # the stable id of the item's own Document
     outcome: ItemOutcome
     review_status: ReviewStatus
+
+
+class GraphFactKind(StrEnum):
+    """Which of the two a graph fact is."""
+
+    NODE = "node"
+    EDGE = "edge"
+
+
+@dataclass(frozen=True)
+class SavedGraphFact:
+    """What one save did to the source Document's version of a node or edge. A node and an edge may share a key."""
+
+    kind: GraphFactKind
+    key: str  # its `node_key` or `edge_key`
+    outcome: ItemOutcome
 
 
 class MdragClient:
@@ -152,12 +177,14 @@ class MdragClient:
         Document. The set is saved whole or not at all. Returns a row for every item sent and for every item this
         save took the source away from. mdrag takes the app from `credential.app_credential`, so it is required."""
         body = await self._request("PUT", EXTRACTED_SETS_PATH, credential, json=request)
-        _set_string(body, "collection_id")
-        _set_string(body, "source_document_uid")
-        items = body.get("items")
-        if not isinstance(items, list):
-            raise MdragContractError(f"PUT {EXTRACTED_SETS_PATH}: items is missing or not a list")
-        return [_saved_item(item) for item in items]
+        return [_saved_item(item) for item in _set_rows(EXTRACTED_SETS_PATH, body, "items")]
+
+    async def save_graph_set(self, credential: MdragCredential, request: dict[str, Any]) -> list[SavedGraphFact]:
+        """`PUT /graph-facts/sets`: replace every node and edge one registration and Workflow found in one source
+        Document. The set is saved whole or not at all. Returns a row for every node and edge sent and for every one
+        this save archived. mdrag takes the app from `credential.app_credential`, so it is required."""
+        body = await self._request("PUT", GRAPH_SETS_PATH, credential, json=request)
+        return [_saved_fact(fact) for fact in _set_rows(GRAPH_SETS_PATH, body, "facts")]
 
     async def set_archived(self, credential: MdragCredential, document_uid: str, *, archived: bool) -> None:
         """Archive (hidden from search, history kept, reversible) or unarchive a Document."""
@@ -190,26 +217,45 @@ class MdragClient:
         return body
 
 
-def _set_string(body: dict[str, Any], name: str) -> str:
+def _set_string(path: str, body: dict[str, Any], name: str) -> str:
     """A documented string field of a saved set. The error names the field, never what mdrag sent."""
     value = body.get(name)
     if not isinstance(value, str) or not value:
-        raise MdragContractError(f"PUT {EXTRACTED_SETS_PATH}: {name} is missing or not a string")
+        raise MdragContractError(f"PUT {path}: {name} is missing or not a string")
     return value
 
 
-def _saved_item(item: Any) -> SavedExtractedItem:
-    if not isinstance(item, dict):
-        raise MdragContractError(f"PUT {EXTRACTED_SETS_PATH}: an item is not an object")
-    outcome, review_status = _set_string(item, "outcome"), _set_string(item, "review_status")
+def _set_rows(path: str, body: dict[str, Any], name: str) -> list[dict[str, Any]]:
+    """The rows of a saved set, after checking the fields every saved set carries."""
+    _set_string(path, body, "collection_id")
+    _set_string(path, body, "source_document_uid")
+    rows = body.get(name)
+    if not isinstance(rows, list):
+        raise MdragContractError(f"PUT {path}: {name} is missing or not a list")
+    if not all(isinstance(row, dict) for row in rows):
+        raise MdragContractError(f"PUT {path}: a row of {name} is not an object")
+    return rows
+
+
+def _saved_item(item: dict[str, Any]) -> SavedExtractedItem:
+    path = EXTRACTED_SETS_PATH
+    outcome, review_status = _set_string(path, item, "outcome"), _set_string(path, item, "review_status")
     if outcome not in ItemOutcome or review_status not in ReviewStatus:
-        raise MdragContractError(f"PUT {EXTRACTED_SETS_PATH}: unknown outcome or review_status")
+        raise MdragContractError(f"PUT {path}: unknown outcome or review_status")
     return SavedExtractedItem(
-        _set_string(item, "item_key"),
-        _set_string(item, "document_id"),
+        _set_string(path, item, "item_key"),
+        _set_string(path, item, "document_id"),
         ItemOutcome(outcome),
         ReviewStatus(review_status),
     )
+
+
+def _saved_fact(fact: dict[str, Any]) -> SavedGraphFact:
+    path = GRAPH_SETS_PATH
+    kind, outcome = _set_string(path, fact, "kind"), _set_string(path, fact, "outcome")
+    if kind not in GraphFactKind or outcome not in ItemOutcome:
+        raise MdragContractError(f"PUT {path}: unknown kind or outcome")
+    return SavedGraphFact(GraphFactKind(kind), _set_string(path, fact, "key"), ItemOutcome(outcome))
 
 
 def _refusal(method: str, path: str, response: httpx.Response) -> MdragRefusedError:
@@ -231,8 +277,9 @@ def _refusal(method: str, path: str, response: httpx.Response) -> MdragRefusedEr
     message = f"{method} {path}: {status} {code}".strip()  # never the detail: it can name another Collection
     if status == 404:
         return MdragNotFoundError(message, **facts)
-    if path == EXTRACTED_SETS_PATH and status in (409, 422):  # nothing here is about an Annotation
-        return EXTRACTED_SET_ERRORS.get(code, MdragExtractedSetRefusedError)(message, **facts)
+    if path in _SET_REFUSALS and status in (409, 422):  # nothing here is about an Annotation
+        errors, other = _SET_REFUSALS[path]
+        return errors.get(code, other)(message, **facts)
     if status == 409:
         return MdragAnnotationCollectionConflictError(message, **facts)
     if status == 422:
