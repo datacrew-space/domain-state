@@ -67,8 +67,6 @@ jobs:
 
   test:
     needs: runner
-    # Hosted ubuntu-latest is now 26.04, which the MongoDB step below has no pinned tarball for, so hosted runs
-    # use 24.04. Lift this once a pinned tarball for a newer Ubuntu is added to that step.
     runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 20
 
@@ -109,6 +107,7 @@ jobs:
           case "${ID}${VERSION_ID}" in
             ubuntu22.04) DISTRO=ubuntu2204; SHA=d3f4faa45247938514a89c3ac980d6bb8b1247d3dbd416c5119be891c66caf58 ;;
             ubuntu24.04) DISTRO=ubuntu2404; SHA=f0ff41c3f20061f10b49e53dea0b140f8fa440bccdd740554f2a72d9ed8f1b96 ;;
+            ubuntu26.04) DISTRO=ubuntu2404; SHA=f0ff41c3f20061f10b49e53dea0b140f8fa440bccdd740554f2a72d9ed8f1b96 ;;
             debian12) DISTRO=debian12; SHA=66d3f926074c62ffc33537cbe6892d02430b529962bdc09446c0c4b1ee708667 ;;
             *) echo "::error::no pinned MongoDB ${MONGODB_VERSION} tarball for ${ID} ${VERSION_ID}"; exit 1 ;;
           esac
