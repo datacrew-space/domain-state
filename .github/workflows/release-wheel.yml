@@ -33,11 +33,11 @@ jobs:
     # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
     # GitHub-hosted. See ci-workflows docs/select-runner.md. It is the only place CI_RUNS_ON is read.
     runner:
-        uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
+        uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@0863ac442a335141077141575f75e322116a23e2
         permissions:
             contents: read
         with:
-            tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
+            tooling-ref: 0863ac442a335141077141575f75e322116a23e2
             trusted-runs-on: ${{ vars.CI_RUNS_ON }}
             trusted-actors: '["jaewilson07","alix-at-dc"]'
 

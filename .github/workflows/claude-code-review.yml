@@ -42,42 +42,25 @@ jobs:
           echo "::warning title=CI code reviewer is off::This pull request was not reviewed by the CI code reviewer. The owner turns it on by deleting the repository variable CI_CODE_REVIEWER_ENABLED or setting it to anything but false."
           echo "CI code reviewer is off: the repository variable CI_CODE_REVIEWER_ENABLED is false. Delete it to review pull requests." >> "$GITHUB_STEP_SUMMARY"
 
-  # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
-  # GitHub-hosted. These are the rules of ci-workflows docs/select-runner.md, written as an expression: the shared
-  # selector always starts on a hosted machine, and while GitHub billing blocks those, nothing starts at all.
-  # Go back to the shared selector once it can run without a hosted machine.
+  # Picks the runner for every job below. The only job that reads vars.CI_RUNS_ON.
   runner:
-    if: ${{ vars.CI_CODE_REVIEWER_ENABLED != 'false' && (github.event.action != 'edited' || github.event.changes.base != null) }}
-    name: runner / select
-    runs-on: >-
-      ${{ fromJSON(
-        github.event.repository.visibility == 'private'
-        && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.actor)
-        && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.triggering_actor)
-        && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-          || (github.event_name == 'pull_request'
-            && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.event.pull_request.user.login)
-            && github.event.pull_request.head.repo.full_name == github.repository))
-        && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    timeout-minutes: 5
-    permissions: {}
-    outputs:
-      runs-on: ${{ steps.pick.outputs.runs-on }}
-    steps:
-      - name: Report the runner
-        id: pick
-        env:
-          PICK: ${{ runner.environment == 'self-hosted' && vars.CI_RUNS_ON || '"ubuntu-latest"' }}
-        run: echo "runs-on=$PICK" >> "$GITHUB_OUTPUT"
+    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@0863ac442a335141077141575f75e322116a23e2
+    permissions:
+      contents: read
+    with:
+      tooling-ref: 0863ac442a335141077141575f75e322116a23e2
+      select-runs-on: ${{ vars.CI_RUNS_ON }}
+      trusted-runs-on: ${{ vars.CI_RUNS_ON }}
+      trusted-actors: ${{ vars.CI_TRUSTED_ACTORS || '[]' }}
 
   review:
     needs: runner
     # On by default once this file is merged: set the secrets and variables first (see set-up-ci-flows in
     # datacrew-space/ci-workflows). The repository variable CI_CODE_REVIEWER_ENABLED=false turns the reviewer off.
     if: ${{ vars.CI_CODE_REVIEWER_ENABLED != 'false' && (github.event.action != 'edited' || github.event.changes.base != null) }}
-    uses: datacrew-space/ci-workflows/.github/workflows/claude-code-review.yml@bf6614864af505d3f3a7f8a61814cca637b3fbb8
+    uses: datacrew-space/ci-workflows/.github/workflows/claude-code-review.yml@0863ac442a335141077141575f75e322116a23e2
     with:
-      tooling-ref: bf6614864af505d3f3a7f8a61814cca637b3fbb8
+      tooling-ref: 0863ac442a335141077141575f75e322116a23e2
       auto-merge-label: automerge
       fallback-base-url: ${{ vars.HOUSE_GATEWAY_BASE_URL }}
       fallback-model: claude-house
