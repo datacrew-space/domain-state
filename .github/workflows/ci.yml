@@ -42,41 +42,25 @@ permissions:
   contents: read
 
 jobs:
-  # Picks the runner: self-hosted (vars.CI_RUNS_ON) only for trusted accounts on this private repo, else
-  # GitHub-hosted. These are the rules of ci-workflows docs/select-runner.md, written as an expression: the shared
-  # selector always starts on a hosted machine, and while GitHub billing blocks those, nothing starts at all.
-  # Go back to the shared selector once it can run without a hosted machine.
+  # Picks the runner for every job below. The only job that reads vars.CI_RUNS_ON.
   runner:
-    name: runner / select
-    runs-on: >-
-      ${{ fromJSON(
-        github.event.repository.visibility == 'private'
-        && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.actor)
-        && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.triggering_actor)
-        && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-          || (github.event_name == 'pull_request'
-            && contains(fromJSON('["jaewilson07","alix-at-dc"]'), github.event.pull_request.user.login)
-            && github.event.pull_request.head.repo.full_name == github.repository))
-        && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    timeout-minutes: 5
-    permissions: {}
-    outputs:
-      runs-on: ${{ steps.pick.outputs.runs-on }}
-    steps:
-      - name: Report the runner
-        id: pick
-        env:
-          PICK: ${{ runner.environment == 'self-hosted' && vars.CI_RUNS_ON || '"ubuntu-latest"' }}
-        run: echo "runs-on=$PICK" >> "$GITHUB_OUTPUT"
+    uses: datacrew-space/ci-workflows/.github/workflows/select-runner.yml@0863ac442a335141077141575f75e322116a23e2
+    permissions:
+      contents: read
+    with:
+      tooling-ref: 0863ac442a335141077141575f75e322116a23e2
+      select-runs-on: ${{ vars.CI_RUNS_ON }}
+      trusted-runs-on: ${{ vars.CI_RUNS_ON }}
+      trusted-actors: ${{ vars.CI_TRUSTED_ACTORS || '[]' }}
 
   python:
     needs: runner
-    uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
+    uses: datacrew-space/ci-workflows/.github/workflows/python-ci.yml@0863ac442a335141077141575f75e322116a23e2
     with:
       # The `runner` job's answer (a JSON string), as the shared workflow's input expects.
       runs-on: ${{ needs.runner.outputs.runs-on }}
       # working-directory: path/to/uv-project   # when pyproject.toml is not at the repository root
-      tooling-ref: da4a2a816e0b4c6977d55ccb9dceae2d41db71b1
+      tooling-ref: 0863ac442a335141077141575f75e322116a23e2
       python-version: "3.13"
       # The Postgres-backed suite runs in the local `test` job below, not in the shared one.
       run-test: false
@@ -85,7 +69,7 @@ jobs:
     needs: runner
     # Hosted ubuntu-latest is now 26.04, which the MongoDB step below has no pinned tarball for, so hosted runs
     # use 24.04. Lift this once a pinned tarball for a newer Ubuntu is added to that step.
-    runs-on: ${{ needs.runner.outputs.runs-on == '"ubuntu-latest"' && 'ubuntu-24.04' || fromJSON(needs.runner.outputs.runs-on) }}
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 20
 
     env:
